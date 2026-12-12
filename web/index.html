@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Energie-Display installieren</title>
+<script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+<style>
+  body { font-family: system-ui, sans-serif; background: #0a0e16; color: #e8edf3; margin: 0; }
+  main { max-width: 560px; margin: 0 auto; padding: 32px 20px; }
+  h1 { font-size: 28px; margin: 0 0 6px; }
+  p.sub { color: #8a96a8; margin: 0 0 28px; }
+  ol { padding-left: 22px; line-height: 1.6; }
+  li { margin-bottom: 14px; }
+  .btn { margin: 28px 0; }
+  esp-web-install-button button { font-size: 18px; padding: 14px 28px; background: #0a8cff; color: #fff;
+    border: 0; border-radius: 10px; cursor: pointer; }
+  .note { background: #18202e; border-radius: 10px; padding: 14px 16px; color: #aab6c6; font-size: 14px; }
+  b { color: #fff; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Energie-Display</h1>
+  <p class="sub">Firmware direkt aus dem Browser aufs ESP32 laden, ganz ohne Installation.</p>
+
+  <ol>
+    <li>Das Display per <b>USB-Kabel</b> an den PC anschliessen.</li>
+    <li>Auf <b>Installieren</b> klicken und den Anschluss wählen (meist „USB-SERIAL CH340“ oder „COM…“).</li>
+    <li>„Gerät löschen“ bestätigen und etwa 1 Minute warten.</li>
+    <li>Danach erscheint auf dem Display „Einrichtung“. Mit dem Handy ins WLAN <b>Energie-Display</b> wechseln und WLAN, Passwort und EMMA-IP eintragen.</li>
+  </ol>
+
+  <div class="btn">
+    <esp-web-install-button manifest="manifest.json">
+      <button slot="activate">Installieren</button>
+      <span slot="unsupported">Dieser Browser kann das nicht. Bitte <b>Edge</b> oder <b>Chrome</b> am PC verwenden.</span>
+      <span slot="not-allowed">Bitte die Seite über https öffnen.</span>
+    </esp-web-install-button>
+  </div>
+
+  <div class="note">
+    Taucht kein Anschluss auf? Probier ein anderes USB-Kabel, viele Kabel können nur laden.
+    Hängt es beim Verbinden, halte am Board <b>BOOT</b> gedrückt, drück kurz <b>RST</b> und lass BOOT wieder los.
+  </div>
+</main>
+</body>
+</html>
