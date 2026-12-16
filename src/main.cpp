@@ -13,6 +13,7 @@
 #include <Preferences.h>
 #include <time.h>
 #include <DNSServer.h>
+#include <Update.h>
 #include "config.h"
 #include "lgfx_cyd35c.h"
 #include "modbus_tcp.h"
@@ -942,6 +943,39 @@ void setup() {
   web.on("/", handleRoot);
   web.on("/json", handleJson);
   web.on("/setup", []() { web.send(200, "text/html", setupPage(false)); });
+
+  // Update per Browser: http://<IP>/update  -> firmware-ota.bin hochladen
+  web.on("/update", HTTP_GET, []() {
+    web.send(200, "text/html", F("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
+      "<body style='font-family:sans-serif;background:#0a0e16;color:#eee;padding:20px;max-width:480px;margin:auto'>"
+      "<h2>Firmware-Update</h2><p>Neueste Datei: <a style=color:#6af "
+      "href='https://olihaus.github.io/energie-display/firmware-ota.bin'>firmware-ota.bin</a> herunterladen, "
+      "dann hier ausw&auml;hlen.</p><form method=post enctype=multipart/form-data>"
+      "<input type=file name=fw accept=.bin style='margin:16px 0'><br>"
+      "<button style='padding:14px 24px;font-size:17px;background:#0a8cff;color:#fff;border:0;border-radius:10px'>"
+      "Update starten</button></form>"));
+  });
+  web.on("/update", HTTP_POST,
+    []() {
+      bool ok = !Update.hasError();
+      web.send(200, "text/html", ok ? F("<meta charset=utf-8><body style='font-family:sans-serif;padding:20px'>"
+                                        "<h2>Update ok</h2>Das Display startet neu.")
+                                    : F("<h2>Update fehlgeschlagen</h2>"));
+      delay(1500);
+      if (ok) ESP.restart();
+    },
+    []() {
+      HTTPUpload& up = web.upload();
+      if (up.status == UPLOAD_FILE_START) {
+        tft.fillScreen(C_BG);
+        textAt(W / 2, H / 2, "Update ...", C_TEXT, &fonts::FreeSans12pt7b, textdatum_t::middle_center);
+        Update.begin(UPDATE_SIZE_UNKNOWN);
+      } else if (up.status == UPLOAD_FILE_WRITE) {
+        Update.write(up.buf, up.currentSize);
+      } else if (up.status == UPLOAD_FILE_END) {
+        Update.end(true);
+      }
+    });
   web.on("/save", HTTP_POST, handleSave);
   web.begin();
 
