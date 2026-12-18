@@ -557,7 +557,8 @@ static void drawFlowValues() {
     String nm;
     for (int i = 0; i < nCars; i++) if (cars[i].name == D.carVehicle) nm = cars[i].title;
     if (nm.isEmpty()) nm = D.carName;
-    String s2 = !D.carConnected ? String("frei")
+    String s2 = !D.carConnected
+              ? ((skodaOn() && SK.valid) ? SK.name.substring(0, 9) + " " + fmtPct(SK.soc) : String("frei"))
               : (nm.length() ? nm.substring(0, 9) + " " : String("")) + (isnan(D.carSoc) ? String("") : fmtPct(D.carSoc));
     field(AX + 4, AY + 44, AW - 8, 14, s2, C_DIM, &fonts::Font2);
   } else {
