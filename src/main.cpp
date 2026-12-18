@@ -73,7 +73,7 @@ struct Today {
 static char lastError[64] = "";
 
 // Einstellungen (per Handy-Setup gespeichert, Vorgaben aus config.h)
-struct Config { String ssid, pass, emmaIp, evccHost, skodaKey, skodaVin; int source = DATA_SOURCE; } cfg;
+struct Config { String ssid, pass, emmaIp, evccHost, skodaKey, skodaVin; int source = DATA_SOURCE; int ledPct = 10; } cfg;
 
 // Škoda Public API (offiziell, API-Key aus der MyŠkoda-App)
 struct SkodaData {
@@ -876,9 +876,10 @@ static void updateLed() {
   bool green = fresh && D.grid < -LED_THRESHOLD_W;
   bool red = fresh && D.grid > LED_THRESHOLD_W;
   bool night = curBright < BRIGHT_DAY && millis() >= wakeUntil;
-  digitalWrite(4, (red && !night) ? LOW : HIGH);     // aktiv LOW
-  digitalWrite(16, (green && !night) ? LOW : HIGH);
-  digitalWrite(17, HIGH);
+  // LED ist aktiv LOW -> PWM invertiert; Helligkeit aus dem Setup
+  int duty = constrain(cfg.ledPct, 0, 100) * 255 / 100;
+  ledcWrite(1, 255 - ((red && !night) ? duty : 0));
+  ledcWrite(2, 255 - ((green && !night) ? duty : 0));
 }
 
 // ================================================================ Touch
@@ -973,6 +974,7 @@ static void loadConfig() {
   cfg.source = prefs.getInt("src", DATA_SOURCE);
   cfg.skodaKey = prefs.getString("skkey", "");
   cfg.skodaVin = prefs.getString("skvin", "");
+  cfg.ledPct = prefs.getInt("led", 10);
   prefs.end();
 }
 static void saveConfig() {
@@ -981,6 +983,7 @@ static void saveConfig() {
   prefs.putString("emma", cfg.emmaIp); prefs.putString("evcc", cfg.evccHost);
   prefs.putInt("src", cfg.source);
   prefs.putString("skkey", cfg.skodaKey); prefs.putString("skvin", cfg.skodaVin);
+  prefs.putInt("led", cfg.ledPct);
   prefs.end();
 }
 
@@ -1016,7 +1019,14 @@ static String setupPage(bool scan) {
   h += htmlEsc(cfg.skodaKey);
   h += F("\"><label>VIN (Fahrgestellnummer, 17 Zeichen)</label><input name=skvin autocapitalize=characters maxlength=17 value=\"");
   h += htmlEsc(cfg.skodaVin);
-  h += F("\"><button>Speichern &amp; neu starten</button></form>");
+  h += F("\"><label>Helligkeit LED (gr&uuml;n = &Uuml;berschuss, rot = Bezug)</label><select name=led>");
+  const int lv[] = {0, 2, 5, 10, 25, 50, 100};
+  for (int v : lv) {
+    h += "<option value=" + String(v) + (v == cfg.ledPct ? " selected>" : ">");
+    h += v == 0 ? String("Aus") : String(v) + " %";
+    h += "</option>";
+  }
+  h += F("</select><button>Speichern &amp; neu starten</button></form>");
   return h;
 }
 
@@ -1027,6 +1037,7 @@ static void handleSave() {
   if (web.hasArg("evcc")) cfg.evccHost = web.arg("evcc");
   if (web.hasArg("skkey")) { cfg.skodaKey = web.arg("skkey"); cfg.skodaKey.trim(); }
   if (web.hasArg("skvin")) { cfg.skodaVin = web.arg("skvin"); cfg.skodaVin.trim(); cfg.skodaVin.toUpperCase(); }
+  if (web.hasArg("led")) cfg.ledPct = constrain(web.arg("led").toInt(), 0, 100);
   if (web.hasArg("src")) cfg.source = web.arg("src").toInt() == SRC_EVCC ? SRC_EVCC : SRC_EMMA;
   saveConfig();
   web.send(200, "text/html", F("<meta charset=utf-8><body style='font-family:sans-serif;background:#0a0e16;color:#eee;padding:20px'>"
@@ -1089,8 +1100,9 @@ static void connectWifi() {
 
 void setup() {
   Serial.begin(115200);
-  pinMode(4, OUTPUT); pinMode(16, OUTPUT); pinMode(17, OUTPUT);
-  digitalWrite(4, HIGH); digitalWrite(16, HIGH); digitalWrite(17, HIGH);
+  pinMode(17, OUTPUT); digitalWrite(17, HIGH);        // blau aus
+  ledcSetup(1, 5000, 8); ledcAttachPin(4, 1);  ledcWrite(1, 255);   // rot
+  ledcSetup(2, 5000, 8); ledcAttachPin(16, 2); ledcWrite(2, 255);   // grün
 
   tft.init();
   tft.setRotation(DISPLAY_ROTATION);
