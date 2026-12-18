@@ -43,7 +43,10 @@ private:
   bool ensure() {
     if (_c.connected()) return true;
     _c.stop();
-    if (!_c.connect(_ip, _port, 3000)) { strcpy(lastError, "connect failed"); return false; }
+    if (!_c.connect(_ip, _port, 3000)) {
+      snprintf(lastError, sizeof(lastError), "connect failed %s", _ip.toString().c_str());
+      return false;
+    }
     _c.setNoDelay(true);
     delay(1000);                                // Huawei braucht kurz nach dem Connect
     return true;

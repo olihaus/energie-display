@@ -339,7 +339,7 @@ static void fetchSkoda() {
   tls.setInsecure();            // kein Zertifikats-Check (Heimnetz, spart Speicher)
   HTTPClient http;
   http.setTimeout(10000);
-  http.useHTTP10(true);
+  // Server verlangt HTTP/1.1 (sonst 426) -> Antwort komplett lesen, dann parsen
   String url = "https://public.api.connect.skoda-auto.cz/api/v1/vehicles/" + cfg.skodaVin + "?include=info,charging";
   if (!http.begin(tls, url)) { strcpy(SK.err, "begin"); return; }
   http.addHeader("X-API-Key", cfg.skodaKey);
@@ -364,8 +364,10 @@ static void fetchSkoda() {
   st["battery"]["stateOfChargeInPercent"] = true; st["battery"]["remainingCruisingRangeInMeters"] = true;
 
   JsonDocument doc;
-  DeserializationError e = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
+  String body = http.getString();
   http.end();
+  DeserializationError e = deserializeJson(doc, body, DeserializationOption::Filter(filter));
+  body = String();
   if (e) { snprintf(SK.err, sizeof(SK.err), "JSON %s", e.c_str()); return; }
 
   JsonVariant ve = doc["vehicle"];
