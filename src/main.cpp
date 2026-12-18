@@ -9,6 +9,7 @@
 #include <ESPmDNS.h>
 #include <ArduinoOTA.h>
 #include <HTTPClient.h>
+#include <WiFiClientSecure.h>
 #include <ArduinoJson.h>
 #include <Preferences.h>
 #include <time.h>
@@ -72,7 +73,18 @@ struct Today {
 static char lastError[64] = "";
 
 // Einstellungen (per Handy-Setup gespeichert, Vorgaben aus config.h)
-struct Config { String ssid, pass, emmaIp, evccHost; int source = DATA_SOURCE; } cfg;
+struct Config { String ssid, pass, emmaIp, evccHost, skodaKey, skodaVin; int source = DATA_SOURCE; } cfg;
+
+// Škoda Public API (offiziell, API-Key aus der MyŠkoda-App)
+struct SkodaData {
+  bool valid = false;
+  String name, state, expires;
+  float soc = NAN, range = NAN, powerKw = NAN;
+  int remainMin = -1;
+  time_t captured = 0;
+  char err[48] = "";
+} SK;
+static uint32_t lastSkoda = 0, skodaInterval = 15000;   // erster Abruf kurz nach dem Start
 static uint32_t lastPoll = 0, lastCounter = 0, lastIntegrate = 0, lastSave = 0;
 
 // Verlauf: 240 Minuten (4 h), Werte in 10 W
@@ -306,6 +318,90 @@ static bool evccSetMode(const char* mode) {
   return code == 200;
 }
 
+// ================================================================ Škoda Public API
+static time_t parseIsoUtc(const char* s) {
+  int Y, M, Dd, h, m, sec;
+  if (!s || sscanf(s, "%d-%d-%dT%d:%d:%d", &Y, &M, &Dd, &h, &m, &sec) != 6) return 0;
+  Y -= M <= 2;
+  long era = (Y >= 0 ? Y : Y - 399) / 400;
+  long yoe = Y - era * 400;
+  long doy = (153 * (M + (M > 2 ? -3 : 9)) + 2) / 5 + Dd - 1;
+  long doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  long days = era * 146097L + doe - 719468;
+  return (time_t)days * 86400 + h * 3600 + m * 60 + sec;
+}
+
+static bool skodaOn() { return cfg.skodaKey.length() > 10 && cfg.skodaVin.length() >= 17; }
+
+// Max. 20 Abfragen pro Stunde erlaubt -> alle 5 Minuten
+static void fetchSkoda() {
+  WiFiClientSecure tls;
+  tls.setInsecure();            // kein Zertifikats-Check (Heimnetz, spart Speicher)
+  HTTPClient http;
+  http.setTimeout(10000);
+  http.useHTTP10(true);
+  String url = "https://public.api.connect.skoda-auto.cz/api/v1/vehicles/" + cfg.skodaVin + "?include=info,charging";
+  if (!http.begin(tls, url)) { strcpy(SK.err, "begin"); return; }
+  http.addHeader("X-API-Key", cfg.skodaKey);
+  const char* hk[] = {"X-API-Key-Expires-At"};
+  http.collectHeaders(hk, 1);
+  int code = http.GET();
+  if (code != 200) {
+    snprintf(SK.err, sizeof(SK.err), "HTTP %d%s", code,
+             code == 401 || code == 403 ? " - Key/VIN pruefen" : code == 429 ? " - Limit, warte" : "");
+    if (code == 429) skodaInterval = 900000;
+    http.end();
+    return;
+  }
+  SK.expires = http.header("X-API-Key-Expires-At");
+
+  JsonDocument filter;
+  JsonObject v = filter["vehicle"].to<JsonObject>();
+  v["name"] = true;
+  v["charging"]["carCapturedTimestamp"] = true;
+  JsonObject st = v["charging"]["status"].to<JsonObject>();
+  st["state"] = true; st["chargePowerInKw"] = true; st["remainingTimeToFullyChargedInMinutes"] = true;
+  st["battery"]["stateOfChargeInPercent"] = true; st["battery"]["remainingCruisingRangeInMeters"] = true;
+
+  JsonDocument doc;
+  DeserializationError e = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
+  http.end();
+  if (e) { snprintf(SK.err, sizeof(SK.err), "JSON %s", e.c_str()); return; }
+
+  JsonVariant ve = doc["vehicle"];
+  JsonVariant cs = ve["charging"]["status"];
+  SK.name = (const char*)(ve["name"] | "");
+  if (SK.name.isEmpty()) SK.name = "Elroq";
+  float soc = num(cs["battery"]["stateOfChargeInPercent"]);
+  float rm = num(cs["battery"]["remainingCruisingRangeInMeters"]);
+  if (!isnan(soc)) SK.soc = soc;
+  if (!isnan(rm)) SK.range = rm / 1000.0f;
+  SK.state = (const char*)(cs["state"] | "");
+  float pk = num(cs["chargePowerInKw"]);
+  SK.powerKw = isnan(pk) ? 0 : pk;
+  float rem = num(cs["remainingTimeToFullyChargedInMinutes"]);
+  SK.remainMin = isnan(rem) ? -1 : (int)rem;
+  SK.captured = parseIsoUtc(ve["charging"]["carCapturedTimestamp"] | "");
+  SK.valid = true;
+  SK.err[0] = 0;
+  skodaInterval = 300000;
+}
+
+static bool skPlugged()  { return SK.valid && SK.state.length() && SK.state != "CONNECT_CABLE"; }
+static bool skCharging() { return SK.valid && SK.state == "CHARGING"; }
+
+// Ohne evcc: Škoda-Daten als "angestecktes Auto" für die Fluss-Seite
+static void applySkodaToLive() {
+  if (cfg.source == SRC_EVCC || !SK.valid) return;
+  D.carName = SK.name;
+  D.carVehicle = "";
+  D.carSoc = SK.soc;
+  D.carConnected = skPlugged();
+  D.carCharging = skCharging();
+  D.car = D.carCharging ? SK.powerKw * 1000 : 0;
+  D.carSession = NAN;
+}
+
 // ================================================================ Integration / Verlauf
 static void integrate() {
   uint32_t now = millis();
@@ -407,7 +503,8 @@ static Flow flows[4] = {
   {HX + HW, 160, BX, 160, 0, C_BATT, 0},          // Haus -> Batterie
   {240, HY + HH, 240, AY, 0, C_CAR, 0},           // Haus -> Auto
 };
-static bool hasCar() { return cfg.source == SRC_EVCC; }
+static bool isEvcc() { return cfg.source == SRC_EVCC; }
+static bool hasCar() { return isEvcc() || skodaOn(); }
 
 static void drawFlowStatic() {
   box(PVX, PVY, PVW, PVH, "Solar", C_PV);
@@ -457,6 +554,7 @@ static void drawFlowValues() {
     field(AX + 4, AY + 24, AW - 8, 22, s, C_CAR, &fonts::FreeSansBold9pt7b);
     String nm;
     for (int i = 0; i < nCars; i++) if (cars[i].name == D.carVehicle) nm = cars[i].title;
+    if (nm.isEmpty()) nm = D.carName;
     String s2 = !D.carConnected ? String("frei")
               : (nm.length() ? nm.substring(0, 9) + " " : String("")) + (isnan(D.carSoc) ? String("") : fmtPct(D.carSoc));
     field(AX + 4, AY + 44, AW - 8, 14, s2, C_DIM, &fonts::Font2);
@@ -572,7 +670,7 @@ static void drawTodayStatic() {
   uint16_t ac[6] = {C_PV, C_HOUSE, C_IMP, C_EXP, C_PV, C_EXP};
   for (int i = 0; i < 6; i++) box(tileX(i % 3), tileY(i / 3), TW, TH, lbl[i], ac[i]);
   textAt(10, 206, "Batterie geladen / entladen", C_DIM, &fonts::FreeSans9pt7b);
-  if (hasCar()) textAt(10, 244, "Auto geladen (heute)", C_DIM, &fonts::FreeSans9pt7b);
+  if (isEvcc()) textAt(10, 244, "Auto geladen (heute)", C_DIM, &fonts::FreeSans9pt7b);
 }
 
 static void drawTodayValues() {
@@ -586,7 +684,7 @@ static void drawTodayValues() {
 
   String b = fmtKWh(T.chgWh / 1000) + "  /  " + fmtKWh(T.disWh / 1000);
   field(250, 202, 220, 26, b, C_BATT, &fonts::FreeSansBold9pt7b, C_BG, textdatum_t::middle_right);
-  if (hasCar()) field(250, 240, 220, 26, fmtKWh(T.carWh / 1000), C_CAR, &fonts::FreeSansBold9pt7b, C_BG, textdatum_t::middle_right);
+  if (isEvcc()) field(250, 240, 220, 26, fmtKWh(T.carWh / 1000), C_CAR, &fonts::FreeSansBold9pt7b, C_BG, textdatum_t::middle_right);
 }
 
 // ================================================================ Seite: Auto
@@ -599,21 +697,60 @@ static int carsDrawn = -1;
 static const int CY = 36, CH = 118, CW = 225;
 static int cardX(int i) { return 10 + i * (CW + 10); }
 
+struct CarView { String title; float soc = NAN, range = NAN; bool plugged = false, charging = false; };
+
+static bool looksLikeSkoda(const String& a) {
+  String l = a; l.toLowerCase();
+  String n = SK.name; n.toLowerCase();
+  return l.indexOf("elroq") >= 0 || l.indexOf("skoda") >= 0 || l.indexOf("enyaq") >= 0 || (n.length() && l == n);
+}
+
+// Liste der anzuzeigenden Autos: evcc + Škoda zusammengeführt
+static int buildCars(CarView* out) {
+  int n = 0;
+  if (isEvcc()) {
+    if (nCars == 0) {
+      out[0].title = D.carName.length() ? D.carName : String("Fahrzeug");
+      out[0].soc = D.carSoc; out[0].plugged = D.carConnected; out[0].charging = D.carCharging;
+      n = 1;
+    } else {
+      for (int i = 0; i < nCars && n < MAX_CARS; i++, n++) {
+        out[n].title = cars[i].title; out[n].soc = cars[i].soc; out[n].range = cars[i].range;
+        out[n].plugged = D.carConnected && cars[i].name == D.carVehicle;
+        out[n].charging = out[n].plugged && D.carCharging;
+      }
+    }
+  }
+  if (skodaOn()) {
+    int idx = -1;
+    for (int i = 0; i < n; i++) if (looksLikeSkoda(out[i].title)) idx = i;
+    if (idx < 0 && n < MAX_CARS) { idx = n++; out[idx].title = SK.valid ? SK.name : String("Elroq"); }
+    if (idx >= 0 && SK.valid) {
+      out[idx].soc = SK.soc;                                     // Škoda-API ist für den Elroq die beste Quelle
+      if (!isnan(SK.range)) out[idx].range = SK.range;
+      out[idx].plugged = out[idx].plugged || skPlugged();
+      out[idx].charging = out[idx].charging || skCharging();
+    }
+  }
+  return n;
+}
+
 static void drawCarStatic() {
   if (!hasCar()) {
-    textAt(W / 2, 110, "Fahrzeugdaten kommen von evcc.", C_TEXT, &fonts::FreeSans12pt7b, textdatum_t::middle_center);
-    textAt(W / 2, 145, "Im Setup Quelle \"evcc\" waehlen:", C_DIM, &fonts::FreeSans9pt7b, textdatum_t::middle_center);
-    textAt(W / 2, 170, String("http://") + HOSTNAME + ".local/setup", C_DIM, &fonts::FreeSans9pt7b, textdatum_t::middle_center);
+    textAt(W / 2, 100, "Noch kein Auto eingerichtet.", C_TEXT, &fonts::FreeSans12pt7b, textdatum_t::middle_center);
+    textAt(W / 2, 135, "Skoda API-Key + VIN oder evcc im Setup:", C_DIM, &fonts::FreeSans9pt7b, textdatum_t::middle_center);
+    textAt(W / 2, 160, String("http://") + WiFi.localIP().toString() + "/setup", C_DIM, &fonts::FreeSans9pt7b, textdatum_t::middle_center);
     return;
   }
-  int n = max(nCars, 1);
+  CarView cv[MAX_CARS];
+  int n = max(buildCars(cv), 1);
   for (int i = 0; i < MAX_CARS; i++) {
     if (i < n) box(cardX(i), CY, CW, CH, "", C_CAR);
     else tft.fillRect(cardX(i), CY, CW, CH, C_BG);
   }
   textAt(10, 166, "Ladeleistung", C_DIM, &fonts::FreeSans9pt7b);
-  textAt(470, 166, "Diese Ladung", C_DIM, &fonts::FreeSans9pt7b, textdatum_t::top_right);
-  carsDrawn = nCars;
+  textAt(470, 166, isEvcc() ? "Diese Ladung" : "Voll in", C_DIM, &fonts::FreeSans9pt7b, textdatum_t::top_right);
+  carsDrawn = n;
 }
 
 // Eine Fahrzeugkarte: Name, SoC-Balken, Reichweite, Status
@@ -642,29 +779,40 @@ static void drawCarCard(int i, const String& title, float soc, float range, bool
   field(x + 6, CY + 90, CW - 12, 20, st, charging ? C_EXP : (plugged ? C_CAR : C_DIM), &fonts::FreeSans9pt7b);
 }
 
+static String fmtMin(int m) {
+  if (m < 0) return "--";
+  char b[16];
+  if (m >= 60) snprintf(b, sizeof(b), "%d h %02d min", m / 60, m % 60); else snprintf(b, sizeof(b), "%d min", m);
+  return b;
+}
+
 static void drawCarValues() {
   if (!hasCar()) return;
-  if (carsDrawn != nCars) drawCarStatic();
+  CarView cv[MAX_CARS];
+  int n = buildCars(cv);
+  if (carsDrawn != max(n, 1)) drawCarStatic();
+  for (int i = 0; i < n; i++) drawCarCard(i, cv[i].title, cv[i].soc, cv[i].range, cv[i].plugged, cv[i].charging);
 
-  if (nCars == 0) {
-    // ältere evcc-Version ohne Fahrzeugliste: nur Ladepunkt
-    String t = D.carName.length() ? D.carName : String("Fahrzeug");
-    drawCarCard(0, t, D.carSoc, NAN, D.carConnected, D.carCharging);
-  } else {
-    for (int i = 0; i < nCars; i++) {
-      bool plugged = D.carConnected && cars[i].name == D.carVehicle;
-      drawCarCard(i, cars[i].title, cars[i].soc, cars[i].range, plugged, plugged && D.carCharging);
+  if (isEvcc()) {
+    field(10, 186, 200, 28, D.carConnected ? fmtW(D.car) : String("--"), C_CAR, &fonts::FreeSansBold12pt7b, C_BG, textdatum_t::middle_left);
+    field(270, 186, 200, 28, fmtKWh(D.carSession), C_CAR, &fonts::FreeSansBold12pt7b, C_BG, textdatum_t::middle_right);
+    for (int i = 0; i < 4; i++) {
+      bool a = D.carMode == MODES[i];
+      tft.fillRoundRect(modeBtnX(i), MBY, MBW, MBH, 10, a ? C_ACCENT : C_BOX);
+      tft.drawRoundRect(modeBtnX(i), MBY, MBW, MBH, 10, a ? C_ACCENT : C_BORDER);
+      textAt(modeBtnX(i) + MBW / 2, MBY + MBH / 2, MLABEL[i], C_TEXT, &fonts::FreeSansBold9pt7b, textdatum_t::middle_center);
     }
-  }
-
-  field(10, 186, 200, 28, D.carConnected ? fmtW(D.car) : String("--"), C_CAR, &fonts::FreeSansBold12pt7b, C_BG, textdatum_t::middle_left);
-  field(270, 186, 200, 28, fmtKWh(D.carSession), C_CAR, &fonts::FreeSansBold12pt7b, C_BG, textdatum_t::middle_right);
-
-  for (int i = 0; i < 4; i++) {
-    bool a = D.carMode == MODES[i];
-    tft.fillRoundRect(modeBtnX(i), MBY, MBW, MBH, 10, a ? C_ACCENT : C_BOX);
-    tft.drawRoundRect(modeBtnX(i), MBY, MBW, MBH, 10, a ? C_ACCENT : C_BORDER);
-    textAt(modeBtnX(i) + MBW / 2, MBY + MBH / 2, MLABEL[i], C_TEXT, &fonts::FreeSansBold9pt7b, textdatum_t::middle_center);
+  } else {
+    field(10, 186, 200, 28, skCharging() ? fmtW(SK.powerKw * 1000) : String("--"), C_CAR, &fonts::FreeSansBold12pt7b, C_BG, textdatum_t::middle_left);
+    field(270, 186, 200, 28, skCharging() ? fmtMin(SK.remainMin) : String("--"), C_CAR, &fonts::FreeSansBold12pt7b, C_BG, textdatum_t::middle_right);
+    String info;
+    if (SK.err[0]) info = String("Skoda: ") + SK.err;
+    else if (SK.captured > 0) {
+      struct tm t; localtime_r(&SK.captured, &t); char b[48];
+      strftime(b, sizeof(b), "Stand Skoda-Cloud: %d.%m. %H:%M", &t); info = b;
+    } else info = "Skoda-Daten werden geladen ...";
+    field(10, 230, 460, 22, info, SK.err[0] ? C_WARN : C_DIM, &fonts::FreeSans9pt7b, C_BG, textdatum_t::middle_left);
+    field(10, 254, 460, 20, "Aktualisierung alle 5 Min (Limit der Skoda-API)", C_DIM, &fonts::Font2, C_BG, textdatum_t::middle_left);
   }
 }
 
@@ -680,9 +828,11 @@ static void drawInfoValues() {
   snprintf(l[n++], 64, "Netz %.0f W (+Bezug) | 30358 roh: %.0f", D.grid, D.rawFeedIn);
   snprintf(l[n++], 64, "Batt %.0f W (+Laden) | SoC %.1f %%", D.batt, D.soc);
   snprintf(l[n++], 64, "Zaehler PV %.2f | Imp %.2f | Exp %.2f", D.pvTotal, D.impTotal, D.expTotal);
+  if (skodaOn()) snprintf(l[n++], 64, "Skoda: %s | Key bis %s", SK.err[0] ? SK.err : (SK.valid ? "ok" : "..."),
+                          SK.expires.length() ? SK.expires.substring(0, 10).c_str() : "?");
   snprintf(l[n++], 64, "Einstellungen: http://%s/setup", WiFi.localIP().toString().c_str());
   for (int i = 0; i < n; i++)
-    field(10, 36 + i * 24, 460, 22, l[i], i == 4 && lastError[0] ? C_WARN : C_TEXT, &fonts::Font2, C_BG, textdatum_t::middle_left);
+    field(10, 36 + i * 22, 460, 21, l[i], i == 4 && lastError[0] ? C_WARN : C_TEXT, &fonts::Font2, C_BG, textdatum_t::middle_left);
 }
 
 // ================================================================ Seitensteuerung
@@ -745,7 +895,7 @@ static void handleTouch() {
       if (p >= 0 && p < P_COUNT && p != page) { page = p; drawPage(); }
       return;
     }
-    if (page == P_CAR && hasCar() && y >= MBY && y < MBY + MBH) {
+    if (page == P_CAR && isEvcc() && y >= MBY && y < MBY + MBH) {
       for (int i = 0; i < 4; i++) {
         if (x >= modeBtnX(i) && x < modeBtnX(i) + MBW) {
           tft.drawRoundRect(modeBtnX(i), MBY, MBW, MBH, 10, C_TEXT);
@@ -769,13 +919,16 @@ static void handleJson() {
   d["pv"] = D.pv; d["house"] = D.house; d["grid"] = D.grid; d["battery"] = D.batt;
   if (!isnan(D.soc)) d["soc"] = D.soc;
   if (hasCar()) {
+    CarView cvj[MAX_CARS]; int ncj = buildCars(cvj);
     d["car"] = D.car; if (!isnan(D.carSoc)) d["carSoc"] = D.carSoc; d["carMode"] = D.carMode;
     JsonArray ca = d["vehicles"].to<JsonArray>();
-    for (int i = 0; i < nCars; i++) {
+    if (skodaOn()) { d["skodaError"] = SK.err; d["skodaKeyExpires"] = SK.expires; }
+    for (int i = 0; i < ncj; i++) {
       JsonObject o = ca.add<JsonObject>();
-      o["name"] = cars[i].title;
-      if (!isnan(cars[i].soc)) o["soc"] = cars[i].soc;
-      if (!isnan(cars[i].range)) o["range"] = cars[i].range;
+      o["name"] = cvj[i].title;
+      if (!isnan(cvj[i].soc)) o["soc"] = cvj[i].soc;
+      if (!isnan(cvj[i].range)) o["range"] = cvj[i].range;
+      o["plugged"] = cvj[i].plugged; o["charging"] = cvj[i].charging;
     }
   }
   JsonObject t = d["today"].to<JsonObject>();
@@ -796,8 +949,9 @@ static void handleRoot() {
   row(D.batt >= 0 ? "Batterie laedt" : "Batterie entlaedt", fmtW(D.batt)); row("SoC", fmtPct(D.soc));
   if (hasCar()) {
     row("Ladeleistung", fmtW(D.car));
-    for (int i = 0; i < nCars; i++)
-      row(cars[i].title.c_str(), fmtPct(cars[i].soc) + (isnan(cars[i].range) ? String("") : "  /  " + String((int)cars[i].range) + " km"));
+    CarView cvw[MAX_CARS]; int ncw = buildCars(cvw);
+    for (int i = 0; i < ncw; i++)
+      row(cvw[i].title.c_str(), fmtPct(cvw[i].soc) + (isnan(cvw[i].range) ? String("") : "  /  " + String((int)cvw[i].range) + " km"));
   }
   row("PV heute", fmtKWh(pvToday())); row("Bezug heute", fmtKWh(impToday())); row("Einspeisung heute", fmtKWh(expToday()));
   row("Fehler", lastError[0] ? lastError : "keine");
@@ -815,6 +969,8 @@ static void loadConfig() {
   cfg.emmaIp = prefs.getString("emma", ip);
   cfg.evccHost = prefs.getString("evcc", EVCC_HOST);
   cfg.source = prefs.getInt("src", DATA_SOURCE);
+  cfg.skodaKey = prefs.getString("skkey", "");
+  cfg.skodaVin = prefs.getString("skvin", "");
   prefs.end();
 }
 static void saveConfig() {
@@ -822,6 +978,7 @@ static void saveConfig() {
   prefs.putString("ssid", cfg.ssid); prefs.putString("pass", cfg.pass);
   prefs.putString("emma", cfg.emmaIp); prefs.putString("evcc", cfg.evccHost);
   prefs.putInt("src", cfg.source);
+  prefs.putString("skkey", cfg.skodaKey); prefs.putString("skvin", cfg.skodaVin);
   prefs.end();
 }
 
@@ -850,6 +1007,13 @@ static String setupPage(bool scan) {
   h += htmlEsc(cfg.emmaIp);
   h += F("\"><label>IP von evcc / NAS <small>(nur bei evcc)</small></label><input name=evcc inputmode=decimal value=\"");
   h += htmlEsc(cfg.evccHost);
+  h += F("\"><h3 style='margin-top:28px'>Skoda Elroq <small>(optional)</small></h3>"
+         "<small>API-Key in der MySkoda-App: Einstellungen &gt; Smart Home &gt; API-Keys "
+         "(oder go.skoda.eu/api-keys am Handy)</small><label>Skoda API-Key</label>"
+         "<input name=skkey autocomplete=off value=\"");
+  h += htmlEsc(cfg.skodaKey);
+  h += F("\"><label>VIN (Fahrgestellnummer, 17 Zeichen)</label><input name=skvin autocapitalize=characters maxlength=17 value=\"");
+  h += htmlEsc(cfg.skodaVin);
   h += F("\"><button>Speichern &amp; neu starten</button></form>");
   return h;
 }
@@ -859,6 +1023,8 @@ static void handleSave() {
   if (web.hasArg("pass")) cfg.pass = web.arg("pass");
   if (web.hasArg("emma")) cfg.emmaIp = web.arg("emma");
   if (web.hasArg("evcc")) cfg.evccHost = web.arg("evcc");
+  if (web.hasArg("skkey")) { cfg.skodaKey = web.arg("skkey"); cfg.skodaKey.trim(); }
+  if (web.hasArg("skvin")) { cfg.skodaVin = web.arg("skvin"); cfg.skodaVin.trim(); cfg.skodaVin.toUpperCase(); }
   if (web.hasArg("src")) cfg.source = web.arg("src").toInt() == SRC_EVCC ? SRC_EVCC : SRC_EMMA;
   saveConfig();
   web.send(200, "text/html", F("<meta charset=utf-8><body style='font-family:sans-serif;background:#0a0e16;color:#eee;padding:20px'>"
@@ -1021,6 +1187,14 @@ void loop() {
       updateLed();
     }
     if (millis() - lastSave > 600000) { lastSave = millis(); if (T.day) saveToday(); }
+  }
+
+  // Škoda-API (unabhängig von EMMA/evcc)
+  if (skodaOn() && WiFi.status() == WL_CONNECTED && millis() - lastSkoda >= skodaInterval) {
+    lastSkoda = millis();
+    fetchSkoda();
+    applySkodaToLive();
+    if (page == P_CAR || page == P_FLOW || page == P_INFO) updatePage();
   }
 
   // Animation ~25 fps
