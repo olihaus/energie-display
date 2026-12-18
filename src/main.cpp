@@ -523,6 +523,11 @@ static void drawFlowStatic() {
   textAt(470, 214, "Einspeisung heute", C_DIM, &fonts::FreeSans9pt7b, textdatum_t::top_right);
 }
 
+static bool looksLikeSkodaName(const String& a) {
+  String l = a; l.toLowerCase();
+  return l.indexOf("elroq") >= 0 || l.indexOf("skoda") >= 0 || l.indexOf("enyaq") >= 0;
+}
+
 static void drawFlowValues() {
   const lgfx::IFont* big = &fonts::FreeSansBold12pt7b;
   field(PVX + 4, PVY + 26, PVW - 8, 28, fmtW(D.pv), C_PV, big);
@@ -552,15 +557,24 @@ static void drawFlowValues() {
   }
 
   if (hasCar()) {
-    String s = D.carConnected ? fmtW(D.car) : String("--");
-    field(AX + 4, AY + 24, AW - 8, 22, s, C_CAR, &fonts::FreeSansBold9pt7b);
+    bool plugged = D.carConnected || (skodaOn() && skPlugged());
+    bool charging = D.carCharging || (skodaOn() && skCharging());
+    // Zeile 1: Status bzw. Ladeleistung
+    String s1; uint16_t c1;
+    if (charging)      { s1 = fmtW(D.car > 0 ? D.car : SK.powerKw * 1000); c1 = C_EXP; }
+    else if (plugged)  { s1 = "angesteckt"; c1 = C_CAR; }
+    else               { s1 = "abgesteckt"; c1 = C_DIM; }
+    field(AX + 4, AY + 24, AW - 8, 22, s1, c1, &fonts::FreeSansBold9pt7b);
+    // Zeile 2: Name + Akkustand
     String nm;
     for (int i = 0; i < nCars; i++) if (cars[i].name == D.carVehicle) nm = cars[i].title;
     if (nm.isEmpty()) nm = D.carName;
-    String s2 = !D.carConnected
-              ? ((skodaOn() && SK.valid) ? SK.name.substring(0, 9) + " " + fmtPct(SK.soc) : String("frei"))
-              : (nm.length() ? nm.substring(0, 9) + " " : String("")) + (isnan(D.carSoc) ? String("") : fmtPct(D.carSoc));
-    field(AX + 4, AY + 44, AW - 8, 14, s2, C_DIM, &fonts::Font2);
+    float soc = D.carSoc;
+    if (skodaOn() && SK.valid && (nm.isEmpty() || !plugged || looksLikeSkodaName(nm))) { if (nm.isEmpty() || !D.carConnected) nm = SK.name; if (isnan(soc) || !D.carConnected) soc = SK.soc; }
+    String s2 = (nm.length() ? nm.substring(0, 9) + " " : String("")) + (isnan(soc) ? String("") : fmtPct(soc));
+    field(AX + 4, AY + 44, AW - 8, 14, s2.length() ? s2 : String("--"), C_DIM, &fonts::Font2);
+    // Farbstreifen oben: grau = abgesteckt, lila = angesteckt, grün = lädt
+    tft.fillRect(AX + 8, AY, AW - 16, 3, charging ? C_EXP : (plugged ? C_CAR : C_LINE));
   } else {
     field(AX + 4, AY + 26, AW - 8, 30, fmtPct(autarkyNow()), C_EXP, big);
   }
