@@ -38,6 +38,11 @@ jobs:
             --flash_mode dio --flash_freq 40m --flash_size 4MB \
             0x1000 $B/bootloader.bin 0x8000 $B/partitions.bin 0xe000 "$BOOT_APP0" 0x10000 $B/firmware.bin
           cp $B/firmware.bin web/firmware-ota.bin
+          # Einzelteile fuer die Flash-Seite: so bleiben gespeicherte Einstellungen (NVS @0x9000) erhalten
+          cp $B/bootloader.bin web/bootloader.bin
+          cp $B/partitions.bin web/partitions.bin
+          cp "$BOOT_APP0" web/boot_app0.bin
+          cp $B/firmware.bin web/app.bin
           ls -la web
       - uses: actions/upload-pages-artifact@v3
         with:
