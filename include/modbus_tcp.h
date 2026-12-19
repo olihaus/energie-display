@@ -36,6 +36,32 @@ public:
     return true;
   }
 
+  // Huawei "2B"-Befehl (Read Device Identification, MEI 0x0E), ein Objekt lesen.
+  // Gibt den Wert als String zurück, "" bei Fehler.
+  String readDeviceId(uint8_t objectId, uint8_t unit = 0) {
+    if (!ensure()) return "";
+    while (_c.available()) _c.read();
+    uint8_t req[11];
+    _tid++;
+    req[0] = _tid >> 8; req[1] = _tid & 0xFF; req[2] = 0; req[3] = 0; req[4] = 0; req[5] = 5;
+    req[6] = unit; req[7] = 0x2B; req[8] = 0x0E; req[9] = 0x04; req[10] = objectId;   // 0x04 = einzelnes Objekt
+    if (_c.write(req, 11) != 11) { fail("write"); return ""; }
+    uint8_t hdr[7];
+    if (!readN(hdr, 7)) { fail("2B timeout"); return ""; }
+    uint16_t len = (hdr[4] << 8) | hdr[5];                 // Länge ab Unit-ID
+    if (len < 2 || len > 260) { fail("2B len"); return ""; }
+    uint8_t buf[260];
+    if (!readN(buf, len - 1)) { fail("2B timeout2"); return ""; }
+    if (buf[0] & 0x80) { snprintf(lastError, sizeof(lastError), "2B Exception %u", buf[1]); return ""; }
+    // buf: FC 2B, MEI 0E, code, conformity, more, next, count, [id, len, value...]
+    if (len - 1 < 9) return "";
+    uint8_t vlen = buf[8];
+    if (9 + vlen > len - 1) vlen = len - 1 - 9;
+    String v;
+    for (int i = 0; i < vlen; i++) v += (char)buf[9 + i];
+    return v;
+  }
+
   void stop() { _c.stop(); }
   char lastError[48] = "";
 

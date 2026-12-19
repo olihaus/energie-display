@@ -69,6 +69,9 @@ struct Wallbox {
   float power = NAN;               // aus Zählerdifferenz
   bool charging = false;
   String model;
+  int count = -1;                  // Register 30804 "Anzahl Ladestationen"
+  String devList, probeLog;        // Diagnose für /diag
+  bool listDone = false;
 } WB;
 
 // Alle in evcc konfigurierten Fahrzeuge (auch nicht angesteckte)
@@ -247,24 +250,61 @@ static void fetchEmmaCounters() {
 
 // Wallbox suchen: Modbus-IDs abklappern, bis "Charger" im Gerätenamen steht
 static const uint8_t WB_CANDIDATES[] = {2, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+
+static void wbFound(int id, const String& model) {
+  WB.id = id; WB.model = model;
+  prefs.begin("cfg", false); prefs.putInt("wbid", id); prefs.end();
+}
+
+// Wert eines Attributs "k=wert;" aus der 2B-Gerätebeschreibung
+static String attr2B(const String& d, int k) {
+  String key = String(k) + "=";
+  int p = d.startsWith(key) ? 0 : d.indexOf(";" + key);
+  if (p < 0) return "";
+  if (p > 0 || !d.startsWith(key)) p += 1;
+  p += key.length();
+  int e = d.indexOf(';', p);
+  return e < 0 ? d.substring(p) : d.substring(p, e);
+}
+
+// Schrittweise Suche (ein Schritt pro Abfragezyklus, damit die Anzeige flüssig bleibt)
 static void wallboxSearchStep() {
   if (WB.id > 0 || WB.searchDone) return;
-  if (WB.probe == 0) {                                     // gibt es überhaupt eine?
+  if (WB.probe == 0 && WB.count < 0) {
     uint16_t c;
-    if (mb.read(30804, 1, &c) && c == 0) { WB.searchDone = true; return; }
-    delay(50);
+    WB.count = mb.read(30804, 1, &c) ? c : -2;
+    return;
   }
+  // 1. Geräteliste des EMMA (2B-Befehl): Objekt 0x87 = Anzahl, ab 0x88 Beschreibungen
+  if (!WB.listDone) {
+    WB.listDone = true;
+    String cnt = mb.readDeviceId(0x87);
+    int n = cnt.length() ? (uint8_t)cnt[0] : 0;
+    WB.devList = "2B: " + String(n) + " Geraete\n";
+    for (int i = 0; i < n && i < 12; i++) {
+      delay(50);
+      String d = mb.readDeviceId(0x88 + i);
+      WB.devList += d + "\n";
+      String l = d; l.toLowerCase();
+      if (l.indexOf("charger") >= 0 || l.indexOf("charge") >= 0) {
+        int id = attr2B(d, 5).toInt();
+        if (id > 0) { wbFound(id, attr2B(d, 1)); return; }
+      }
+    }
+    return;
+  }
+  // 2. Fallback: Modbus-IDs abklappern und Gerätenamen lesen
   if (WB.probe >= (int)sizeof(WB_CANDIDATES)) { WB.searchDone = true; return; }
   uint8_t id = WB_CANDIDATES[WB.probe++];
   uint16_t r[15];
   if (mb.read(30000, 15, r, id)) {
     char name[31]; for (int i = 0; i < 15; i++) { name[2 * i] = r[i] >> 8; name[2 * i + 1] = r[i] & 0xFF; } name[30] = 0;
     String n = name; n.trim();
+    WB.probeLog += "ID " + String(id) + ": " + n + "\n";
     String l = n; l.toLowerCase();
-    if (l.indexOf("charger") >= 0) {
-      WB.id = id; WB.model = n;
-      prefs.begin("cfg", false); prefs.putInt("wbid", id); prefs.end();
-    }
+    if (l.indexOf("charger") >= 0) wbFound(id, n);
+  } else {
+    WB.probeLog += "ID " + String(id) + ": " + String(mb.lastError) + "\n";
   }
 }
 
@@ -960,7 +1000,7 @@ static void drawInfoValues() {
   if (cfg.source == SRC_EMMA) {
     if (WB.id > 0) snprintf(l[n++], 64, "Wallbox ID %d | %.1f kWh | %s", WB.id, WB.totalWh / 1000,
                             WB.charging ? (isnan(WB.power) ? "laedt" : (String((int)WB.power) + " W").c_str()) : "bereit");
-    else snprintf(l[n++], 64, "Wallbox: %s", WB.searchDone ? "nicht gefunden" : "suche ...");
+    else snprintf(l[n++], 64, "Wallbox: %s (30804=%d) -> /diag", WB.searchDone ? "nicht gefunden" : "suche ...", WB.count);
   }
   if (skodaOn()) snprintf(l[n++], 64, "Skoda: %s | Key bis %s", SK.err[0] ? SK.err : (SK.valid ? "ok" : "..."),
                           SK.expires.length() ? SK.expires.substring(0, 10).c_str() : "?");
@@ -1261,6 +1301,18 @@ void setup() {
   web.on("/", handleRoot);
   web.on("/json", handleJson);
   web.on("/setup", []() { web.send(200, "text/html", setupPage(false)); });
+  web.on("/diag", []() {
+    String t = "Wallbox-ID: " + String(WB.id) + "  Modell: " + WB.model + "\n";
+    t += "30804 (Anzahl Ladestationen): " + String(WB.count) + "\n";
+    t += "Zaehler: " + String(WB.totalWh / 1000, 3) + " kWh  Laden: " + String(WB.charging) + "  P: " + String(WB.power) + " W\n\n";
+    t += WB.devList + "\n" + WB.probeLog;
+    web.send(200, "text/plain; charset=utf-8", t);
+  });
+  web.on("/wbscan", []() {                                   // Suche neu starten
+    prefs.begin("cfg", false); prefs.remove("wbid"); prefs.end();
+    web.send(200, "text/plain", "Wallbox-Suche startet neu ...");
+    delay(500); ESP.restart();
+  });
 
   // Update per Browser: http://<IP>/update  -> firmware-ota.bin hochladen
   web.on("/update", HTTP_GET, []() {
