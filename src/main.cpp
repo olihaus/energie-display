@@ -239,6 +239,61 @@ static bool fetchEmmaLive() {
   return true;
 }
 
+// ---------------------------------------------------------------- EMMA automatisch suchen
+// Antwortet der EMMA nicht mehr (z.B. neue IP vom Router), wird das eigene /24-Netz
+// nach Port 502 abgesucht und das Gerät anhand seines Namens erkannt.
+static void saveConfig();
+static int emmaFails = 0, scanHost = 0;
+static bool scanning = false;
+static uint32_t scanPauseUntil = 0;
+
+static String readName(ModbusTcp& m) {
+  uint16_t r[15];
+  if (!m.read(30000, 15, r)) return "";
+  String n;
+  for (int i = 0; i < 15; i++) { char a = r[i] >> 8, b = r[i] & 0xFF; if (a) n += a; if (b) n += b; }
+  n.trim(); n.toUpperCase();
+  return n;
+}
+
+static void emmaScanStep() {
+  if (millis() < scanPauseUntil) return;
+  IPAddress me = WiFi.localIP();
+  if (!scanning) { scanning = true; scanHost = 1; }
+  for (int k = 0; k < 16 && scanHost <= 254; k++, scanHost++) {
+    IPAddress ip(me[0], me[1], me[2], scanHost);
+    if (ip == me) continue;
+    WiFiClient probe;
+    if (!probe.connect(ip, 502, 150)) continue;             // Port zu -> nächste Adresse
+    probe.stop();
+    ModbusTcp t;
+    t.begin(ip, 502, EMMA_UNIT_ID);
+    String n = readName(t);
+    bool isEmma = n.indexOf("EMMA") >= 0 || n.indexOf("HEMS") >= 0 || n.indexOf("SMARTASSISTANT") >= 0;
+    if (!isEmma && n.length() && n.indexOf("SUN2000") < 0 && n.indexOf("CHARGE") < 0) {
+      uint16_t r[8];                                         // unbekannter Name: EMMA-Register testen
+      isEmma = t.read(30354, 8, r);
+    }
+    t.stop();
+    if (isEmma) {
+      cfg.emmaIp = ip.toString();
+      saveConfig();
+      mb.stop();
+      mb.begin(ip, EMMA_PORT, EMMA_UNIT_ID);
+      scanning = false; emmaFails = 0;
+      snprintf(lastError, sizeof(lastError), "EMMA gefunden: %s", cfg.emmaIp.c_str());
+      return;
+    }
+  }
+  if (scanHost > 254) {
+    scanning = false;
+    scanPauseUntil = millis() + 600000;                      // nichts gefunden: in 10 Min nochmal
+    snprintf(lastError, sizeof(lastError), "EMMA nicht gefunden, neuer Versuch in 10 Min");
+  } else {
+    snprintf(lastError, sizeof(lastError), "Suche EMMA im Netz ... %d/254", scanHost);
+  }
+}
+
 static void fetchEmmaCounters() {
   uint16_t r[4];
   if (mb.read(30348, 4, r)) D.pvTotal = u64(r) / 100.0;
@@ -1403,6 +1458,8 @@ void loop() {
     bool ok;
     if (cfg.source == SRC_EMMA) {
       ok = fetchEmmaLive();
+      if (ok) emmaFails = 0;
+      else if (strstr(lastError, "connect failed") || scanning) { if (++emmaFails >= 4) emmaScanStep(); }
       static uint32_t lastWb = 0;
       if (ok && !WB.searchDone && WB.id <= 0) { delay(50); wallboxSearchStep(); }
       if (ok && WB.id > 0 && millis() - lastWb >= 20000) { lastWb = millis(); delay(50); fetchWallbox(); }
