@@ -90,7 +90,7 @@ struct Today {
 static char lastError[64] = "";
 
 // Einstellungen (per Handy-Setup gespeichert, Vorgaben aus config.h)
-struct Config { String ssid, pass, emmaIp, evccHost, skodaKey, skodaVin; int source = DATA_SOURCE; int ledPct = 10; String car2Name = "Leon"; } cfg;
+struct Config { String ssid, pass, emmaIp, evccHost, skodaKey, skodaVin; int source = DATA_SOURCE; int ledPct = 10; String car2Name = "Leon"; bool flip = false; } cfg;
 
 // Škoda Public API (offiziell, API-Key aus der MyŠkoda-App)
 struct SkodaData {
@@ -1149,6 +1149,7 @@ static void loadConfig() {
   cfg.skodaVin = prefs.getString("skvin", "");
   cfg.ledPct = prefs.getInt("led", 10);
   cfg.car2Name = prefs.getString("car2", "Leon");
+  cfg.flip = prefs.getBool("flip", false);
   prefs.end();
 }
 static void saveConfig() {
@@ -1159,6 +1160,7 @@ static void saveConfig() {
   prefs.putString("skkey", cfg.skodaKey); prefs.putString("skvin", cfg.skodaVin);
   prefs.putInt("led", cfg.ledPct);
   prefs.putString("car2", cfg.car2Name);
+  prefs.putBool("flip", cfg.flip);
   prefs.end();
 }
 
@@ -1203,7 +1205,11 @@ static String setupPage(bool scan) {
     h += v == 0 ? String("Aus") : String(v) + " %";
     h += "</option>";
   }
-  h += F("</select><button>Speichern &amp; neu starten</button></form>");
+  h += F("</select><label style='display:flex;align-items:center;gap:10px;color:#eee'>"
+         "<input type=checkbox name=flip value=1 style='width:22px;height:22px;margin:0'");
+  if (cfg.flip) h += " checked";
+  h += F("> Display um 180&deg; drehen</label><input type=hidden name=flipsent value=1>"
+         "<button>Speichern &amp; neu starten</button></form>");
   return h;
 }
 
@@ -1215,6 +1221,7 @@ static void handleSave() {
   if (web.hasArg("skkey")) { cfg.skodaKey = web.arg("skkey"); cfg.skodaKey.trim(); }
   if (web.hasArg("skvin")) { cfg.skodaVin = web.arg("skvin"); cfg.skodaVin.trim(); cfg.skodaVin.toUpperCase(); }
   if (web.hasArg("car2")) { cfg.car2Name = web.arg("car2"); cfg.car2Name.trim(); if (cfg.car2Name.isEmpty()) cfg.car2Name = "Auto 2"; }
+  if (web.hasArg("flipsent")) cfg.flip = web.hasArg("flip");
   if (web.hasArg("led")) cfg.ledPct = constrain(web.arg("led").toInt(), 0, 100);
   if (web.hasArg("src")) cfg.source = web.arg("src").toInt() == SRC_EVCC ? SRC_EVCC : SRC_EMMA;
   saveConfig();
@@ -1283,11 +1290,11 @@ void setup() {
   ledcSetup(2, 5000, 8); ledcAttachPin(16, 2); ledcWrite(2, 255);   // grün
 
   tft.init();
-  tft.setRotation(DISPLAY_ROTATION);
+  loadConfig();
+  tft.setRotation(cfg.flip ? (DISPLAY_ROTATION + 2) % 4 : DISPLAY_ROTATION);   // 180° = +2
   tft.setBrightness(BRIGHT_DAY); curBright = BRIGHT_DAY;
   wakeUntil = millis() + WAKE_SECONDS * 1000UL;
 
-  loadConfig();
   connectWifi();
   configTzTime(TZ_INFO, "ch.pool.ntp.org", "pool.ntp.org");
 
