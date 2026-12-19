@@ -1306,6 +1306,24 @@ void setup() {
     t += "30804 (Anzahl Ladestationen): " + String(WB.count) + "\n";
     t += "Zaehler: " + String(WB.totalWh / 1000, 3) + " kWh  Laden: " + String(WB.charging) + "  P: " + String(WB.power) + " W\n\n";
     t += WB.devList + "\n" + WB.probeLog;
+    // Live-Test der Wallbox-Register
+    if (WB.id > 0) {
+      t += "\nLive-Register Wallbox (ID " + String(WB.id) + "):\n";
+      struct { uint16_t a; uint8_t n; const char* name; } regs[] = {
+        {30000, 15, "Name"}, {30076, 2, "Nennleistung"}, {30500, 2, "Spannung L1"},
+        {30506, 2, "Energie total"}, {30508, 2, "Temperatur"}, {40000, 2, "Max-Leistung"}, {40039, 1, "Ladestatus"}};
+      for (auto& r : regs) {
+        uint16_t v[15];
+        delay(60);
+        t += String(r.a) + " " + r.name + ": ";
+        if (mb.read(r.a, r.n, v, WB.id)) {
+          if (r.n == 15) { for (int i = 0; i < 15; i++) { char c1 = v[i] >> 8, c2 = v[i] & 0xFF; if (c1) t += c1; if (c2) t += c2; } }
+          else { for (int i = 0; i < r.n; i++) { char h[8]; snprintf(h, sizeof(h), "%04X ", v[i]); t += h; }
+                 if (r.n == 2) t += " = " + String((uint32_t)(((uint32_t)v[0] << 16) | v[1])); else t += " = " + String(v[0]); }
+        } else t += String("Fehler: ") + mb.lastError;
+        t += "\n";
+      }
+    }
     web.send(200, "text/plain; charset=utf-8", t);
   });
   web.on("/wbscan", []() {                                   // Suche neu starten
