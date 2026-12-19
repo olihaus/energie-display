@@ -1488,6 +1488,10 @@ void loop() {
     if (page == P_CAR || page == P_FLOW || page == P_INFO) updatePage();
   }
 
+  // Info-Seite laufend aktualisieren (auch wenn gerade keine Daten kommen)
+  static uint32_t lastInfo = 0;
+  if (page == P_INFO && millis() - lastInfo >= 2000) { lastInfo = millis(); drawInfoValues(); }
+
   // Animation ~25 fps
   static uint32_t lastAnim = 0;
   if (page == P_FLOW && millis() - lastAnim >= 40) { lastAnim = millis(); animateFlows(); }
