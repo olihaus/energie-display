@@ -72,6 +72,7 @@ struct Wallbox {
   int count = -1;                  // Register 30804 "Anzahl Ladestationen"
   String devList, probeLog;        // Diagnose für /diag
   bool listDone = false;
+  int fails = 0; bool off = false;  // Zähler nicht lesbar -> nicht mehr abfragen
 } WB;
 
 // Alle in evcc konfigurierten Fahrzeuge (auch nicht angesteckte)
@@ -287,7 +288,7 @@ static void emmaScanStep() {
   }
   if (scanHost > 254) {
     scanning = false;
-    scanPauseUntil = millis() + 600000;                      // nichts gefunden: in 10 Min nochmal
+    scanPauseUntil = millis() + 3600000;                     // nichts gefunden: in 1 h nochmal
     snprintf(lastError, sizeof(lastError), "EMMA nicht gefunden, neuer Versuch in 10 Min");
   } else {
     snprintf(lastError, sizeof(lastError), "Suche EMMA im Netz ... %d/254", scanHost);
@@ -366,7 +367,13 @@ static void wallboxSearchStep() {
 static void fetchWallbox() {
   if (WB.id <= 0) return;
   uint16_t r[2];
-  if (!mb.read(30506, 2, r, WB.id)) return;
+  if (WB.off) return;
+  if (!mb.read(30506, 2, r, WB.id)) {
+    // Nicht lesbar: nach 3 Fehlversuchen aufgeben, damit der EMMA nicht ständig neu verbunden wird
+    if (++WB.fails >= 3) WB.off = true;
+    return;
+  }
+  WB.fails = 0;
   uint32_t v = ((uint32_t)r[0] << 16) | r[1];
   if (v == 0xFFFFFFFF) return;
   double wh = v;                                           // Gain 1000 auf kWh = Wh
@@ -1053,7 +1060,8 @@ static void drawInfoValues() {
   snprintf(l[n++], 64, "Batt %.0f W (+Laden) | SoC %.1f %%", D.batt, D.soc);
   snprintf(l[n++], 64, "Zaehler PV %.2f | Imp %.2f | Exp %.2f", D.pvTotal, D.impTotal, D.expTotal);
   if (cfg.source == SRC_EMMA) {
-    if (WB.id > 0) snprintf(l[n++], 64, "Wallbox ID %d | %.1f kWh | %s", WB.id, WB.totalWh / 1000,
+    if (WB.id > 0 && WB.off) snprintf(l[n++], 64, "Wallbox ID %d | Zaehler nicht lesbar (aus)", WB.id);
+    else if (WB.id > 0) snprintf(l[n++], 64, "Wallbox ID %d | %.1f kWh | %s", WB.id, WB.totalWh / 1000,
                             WB.charging ? (isnan(WB.power) ? "laedt" : (String((int)WB.power) + " W").c_str()) : "bereit");
     else snprintf(l[n++], 64, "Wallbox: %s (30804=%d) -> /diag", WB.searchDone ? "nicht gefunden" : "suche ...", WB.count);
   }
@@ -1456,7 +1464,11 @@ void loop() {
   }
 
   // Daten holen
-  if (WiFi.status() == WL_CONNECTED && (lastPoll == 0 || millis() - lastPoll >= POLL_MS)) {
+  // Bei Verbindungsfehlern zum EMMA langsamer neu versuchen (5 s, 10 s, 20 s ... max 60 s)
+  uint32_t pollEvery = POLL_MS;
+  if (cfg.source == SRC_EMMA && emmaFails > 0 && !scanning)
+    pollEvery = min<uint32_t>(60000, POLL_MS << min(emmaFails, 4));
+  if (WiFi.status() == WL_CONNECTED && (lastPoll == 0 || millis() - lastPoll >= pollEvery)) {
     lastPoll = millis();
     bool ok;
     if (cfg.source == SRC_EMMA) {
