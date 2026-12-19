@@ -1459,7 +1459,11 @@ void loop() {
     if (cfg.source == SRC_EMMA) {
       ok = fetchEmmaLive();
       if (ok) emmaFails = 0;
-      else if (strstr(lastError, "connect failed") || scanning) { if (++emmaFails >= 4) emmaScanStep(); }
+      else if (strstr(lastError, "connect failed") || scanning) {
+        if (++emmaFails >= 4) emmaScanStep();
+        if (!scanning && millis() < scanPauseUntil)              // Suchergebnis sichtbar lassen
+          strlcat(lastError, " | Suche: nicht gefunden", sizeof(lastError));
+      }
       static uint32_t lastWb = 0;
       if (ok && !WB.searchDone && WB.id <= 0) { delay(50); wallboxSearchStep(); }
       if (ok && WB.id > 0 && millis() - lastWb >= 20000) { lastWb = millis(); delay(50); fetchWallbox(); }
