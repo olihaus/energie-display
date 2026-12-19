@@ -1283,6 +1283,7 @@ static void handleSave() {
   web.send(200, "text/html", F("<meta charset=utf-8><body style='font-family:sans-serif;background:#0a0e16;color:#eee;padding:20px'>"
                                "<h2>Gespeichert</h2>Das Display startet neu und verbindet sich mit dem WLAN.</body>"));
   delay(1500);
+  mb.stop(); delay(200);
   ESP.restart();
 }
 
@@ -1355,6 +1356,7 @@ void setup() {
 
   ArduinoOTA.setHostname(HOSTNAME);
   ArduinoOTA.onStart([]() {
+    mb.stop();
     tft.fillScreen(C_BG);
     textAt(W / 2, H / 2, "Update ...", C_TEXT, &fonts::FreeSans12pt7b, textdatum_t::middle_center);
   });
@@ -1391,7 +1393,7 @@ void setup() {
   web.on("/wbscan", []() {                                   // Suche neu starten
     prefs.begin("cfg", false); prefs.remove("wbid"); prefs.end();
     web.send(200, "text/plain", "Wallbox-Suche startet neu ...");
-    delay(500); ESP.restart();
+    mb.stop(); delay(500); ESP.restart();
   });
 
   // Update per Browser: http://<IP>/update  -> firmware-ota.bin hochladen
@@ -1412,11 +1414,12 @@ void setup() {
                                         "<h2>Update ok</h2>Das Display startet neu.")
                                     : F("<h2>Update fehlgeschlagen</h2>"));
       delay(1500);
-      if (ok) ESP.restart();
+      if (ok) { mb.stop(); delay(200); ESP.restart(); }
     },
     []() {
       HTTPUpload& up = web.upload();
       if (up.status == UPLOAD_FILE_START) {
+        mb.stop();                                           // EMMA-Verbindung sauber schliessen
         tft.fillScreen(C_BG);
         textAt(W / 2, H / 2, "Update ...", C_TEXT, &fonts::FreeSans12pt7b, textdatum_t::middle_center);
         Update.begin(UPDATE_SIZE_UNKNOWN);
