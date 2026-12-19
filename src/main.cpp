@@ -302,7 +302,7 @@ static void wallboxSearchStep() {
     String n = name; n.trim();
     WB.probeLog += "ID " + String(id) + ": " + n + "\n";
     String l = n; l.toLowerCase();
-    if (l.indexOf("charger") >= 0) wbFound(id, n);
+    if (l.indexOf("charge") >= 0) wbFound(id, n);           // "SCharger", "FusionCharge", ...
   } else {
     WB.probeLog += "ID " + String(id) + ": " + String(mb.lastError) + "\n";
   }
