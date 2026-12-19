@@ -809,7 +809,7 @@ static int carsDrawn = -1;
 static const int CY = 36, CH = 118, CW = 225;
 static int cardX(int i) { return 10 + i * (CW + 10); }
 
-struct CarView { String title; float soc = NAN, range = NAN; bool plugged = false, charging = false; };
+struct CarView { String title; float soc = NAN, range = NAN; bool plugged = false, charging = false, unknown = false; };
 
 static bool looksLikeSkoda(const String& a) {
   String l = a; l.toLowerCase();
@@ -844,13 +844,14 @@ static int buildCars(CarView* out) {
       out[idx].charging = out[idx].charging || skCharging();
     }
   }
-  if (!isEvcc() && wbOn()) {
+  if (!isEvcc() && cfg.car2Name.length()) {
     bool elroq = skPlugged() || skCharging();
     for (int i = 0; i < n; i++)                               // Elroq hängt dran und Wallbox lädt
-      if (elroq && looksLikeSkoda(out[i].title)) out[i].charging = out[i].charging || WB.charging;
+      if (elroq && wbOn() && looksLikeSkoda(out[i].title)) out[i].charging = out[i].charging || WB.charging;
     if (n < MAX_CARS) {
       out[n].title = cfg.car2Name;
-      out[n].plugged = out[n].charging = WB.charging && !elroq;
+      out[n].plugged = out[n].charging = wbOn() && WB.charging && !elroq;
+      out[n].unknown = !wbOn();                               // ohne Wallbox-Daten kein Status
       n++;
     }
   }
@@ -876,7 +877,7 @@ static void drawCarStatic() {
 }
 
 // Eine Fahrzeugkarte: Name, SoC-Balken, Reichweite, Status
-static void drawCarCard(int i, const String& title, float soc, float range, bool plugged, bool charging) {
+static void drawCarCard(int i, const String& title, float soc, float range, bool plugged, bool charging, bool unknown = false) {
   int x = cardX(i);
   field(x + 6, CY + 6, CW - 12, 22, title, C_TEXT, &fonts::FreeSansBold9pt7b);
 
@@ -895,9 +896,11 @@ static void drawCarCard(int i, const String& title, float soc, float range, bool
     spr.deleteSprite();
   }
 
-  String r = isnan(range) ? String("Reichweite --") : String((int)roundf(range)) + " km";
+  String r = unknown ? String("") : isnan(range) ? String("Reichweite --") : String((int)roundf(range)) + " km";
   field(x + 6, CY + 68, CW - 12, 20, r, C_TEXT, &fonts::FreeSans9pt7b);
-  String st = !plugged ? "nicht angesteckt" : (charging ? "laedt" : "angesteckt");
+  bool second = !isEvcc() && title == cfg.car2Name;        // zweites Auto: nur "lädt / lädt nicht" bekannt
+  String st = unknown ? "Wallbox wird gesucht" : !plugged ? (second ? "laedt nicht" : "nicht angesteckt")
+                                                          : (charging ? "laedt" : "angesteckt");
   field(x + 6, CY + 90, CW - 12, 20, st, charging ? C_EXP : (plugged ? C_CAR : C_DIM), &fonts::FreeSans9pt7b);
 }
 
@@ -913,7 +916,7 @@ static void drawCarValues() {
   CarView cv[MAX_CARS];
   int n = buildCars(cv);
   if (carsDrawn != max(n, 1)) drawCarStatic();
-  for (int i = 0; i < n; i++) drawCarCard(i, cv[i].title, cv[i].soc, cv[i].range, cv[i].plugged, cv[i].charging);
+  for (int i = 0; i < n; i++) drawCarCard(i, cv[i].title, cv[i].soc, cv[i].range, cv[i].plugged, cv[i].charging, cv[i].unknown);
 
   if (isEvcc()) {
     field(10, 186, 200, 28, D.carConnected ? fmtW(D.car) : String("--"), C_CAR, &fonts::FreeSansBold12pt7b, C_BG, textdatum_t::middle_left);
