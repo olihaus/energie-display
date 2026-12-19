@@ -96,6 +96,7 @@ struct SkodaData {
   float soc = NAN, range = NAN, powerKw = NAN;
   int remainMin = -1;
   time_t captured = 0;
+  bool atHome = true;              // isVehicleInSavedLocation (lädt zu Hause?)
   char err[48] = "";
 } SK;
 static uint32_t lastSkoda = 0, skodaInterval = 15000;   // erster Abruf kurz nach dem Start
@@ -427,6 +428,7 @@ static void fetchSkoda() {
   JsonObject v = filter["vehicle"].to<JsonObject>();
   v["name"] = true;
   v["charging"]["carCapturedTimestamp"] = true;
+  v["charging"]["isVehicleInSavedLocation"] = true;
   JsonObject st = v["charging"]["status"].to<JsonObject>();
   st["state"] = true; st["chargePowerInKw"] = true; st["remainingTimeToFullyChargedInMinutes"] = true;
   st["battery"]["stateOfChargeInPercent"] = true; st["battery"]["remainingCruisingRangeInMeters"] = true;
@@ -452,6 +454,7 @@ static void fetchSkoda() {
   float rem = num(cs["remainingTimeToFullyChargedInMinutes"]);
   SK.remainMin = isnan(rem) ? -1 : (int)rem;
   SK.captured = parseIsoUtc(ve["charging"]["carCapturedTimestamp"] | "");
+  SK.atHome = ve["charging"]["isVehicleInSavedLocation"] | true;
   SK.valid = true;
   SK.err[0] = 0;
   skodaInterval = 300000;
@@ -459,33 +462,38 @@ static void fetchSkoda() {
 
 static bool skPlugged()  { return SK.valid && SK.state.length() && SK.state != "CONNECT_CABLE"; }
 static bool skCharging() { return SK.valid && SK.state == "CHARGING"; }
+static bool skChargingHome() { return skCharging() && SK.atHome; }
+static bool skChargingAway() { return skCharging() && !SK.atHome; }
+static float skPowerW()  { return skCharging() && !isnan(SK.powerKw) && SK.powerKw > 0 ? SK.powerKw * 1000 : NAN; }
 
 // Ohne evcc: Auto-Status aus Wallbox-Zähler (wer auch immer lädt) + Škoda-API
 static void updateCarLive() {
   if (cfg.source == SRC_EVCC) return;
   D.carVehicle = "";
   D.carSession = NAN;
+  bool elroqHome = (skPlugged() && SK.atHome) || skChargingHome();
   if (wbOn()) {
-    bool wbCh = WB.charging;
-    bool elroq = skPlugged() || skCharging();
-    float p = wbCh ? WB.power : 0;
-    D.car = p;                                             // NAN = lädt, Leistung noch unbekannt
+    bool wbCh = WB.charging || skChargingHome();            // Skoda meldet Laden zu Hause auch vor dem Wallbox-Zähler
     D.carCharging = wbCh;
-    if (wbCh && !elroq) {                                  // Wallbox lädt, Škoda hängt nicht dran -> zweites Auto
+    if (wbCh && !elroqHome) {                               // Wallbox lädt, Škoda hängt nicht dran -> zweites Auto
+      D.car = WB.power;
       D.carName = cfg.car2Name; D.carSoc = NAN; D.carConnected = true;
     } else {
+      // Elroq lädt: Ladeleistung vom Auto (Škoda-API), sonst aus dem Wallbox-Zähler
+      float sp = skChargingHome() ? skPowerW() : NAN;
+      D.car = wbCh ? (!isnan(sp) ? sp : WB.power) : 0;
       D.carName = SK.valid ? SK.name : String("Elroq");
-      D.carSoc = SK.soc; D.carConnected = elroq || wbCh;
+      D.carSoc = SK.soc; D.carConnected = elroqHome || wbCh;
     }
-    D.house = max(0.0f, D.houseRaw - (isnan(p) ? 0 : p));  // Haus ohne Ladeleistung
+    D.house = max(0.0f, D.houseRaw - (isnan(D.car) ? 0 : D.car));  // Haus ohne Ladeleistung
     return;
   }
   if (!SK.valid) return;
   D.carName = SK.name;
   D.carSoc = SK.soc;
-  D.carConnected = skPlugged();
-  D.carCharging = skCharging();
-  D.car = D.carCharging ? SK.powerKw * 1000 : 0;
+  D.carConnected = skPlugged() && SK.atHome;
+  D.carCharging = skChargingHome();                          // Laden unterwegs zählt nicht zum Haus
+  D.car = D.carCharging ? nz(skPowerW()) : 0;
 }
 
 // ================================================================ Integration / Verlauf
@@ -641,11 +649,12 @@ static void drawFlowValues() {
   }
 
   if (hasCar()) {
-    bool plugged = D.carConnected || (skodaOn() && skPlugged());
-    bool charging = D.carCharging || (skodaOn() && skCharging());
+    bool plugged = D.carConnected || (skodaOn() && skPlugged() && SK.atHome);
+    bool charging = D.carCharging || (skodaOn() && skChargingHome());
     // Zeile 1: Status bzw. Ladeleistung
     String s1; uint16_t c1;
-    if (charging)      { float cp = !isnan(D.car) && D.car > 0 ? D.car : (skCharging() ? SK.powerKw * 1000 : NAN);
+    if (!charging && skodaOn() && skChargingAway()) { s1 = "laedt ausw."; c1 = C_CAR; }
+    else if (charging) { float cp = !isnan(D.car) && D.car > 0 ? D.car : skPowerW();
                          s1 = isnan(cp) ? String("laedt") : fmtW(cp); c1 = C_EXP; }
     else if (plugged)  { s1 = "angesteckt"; c1 = C_CAR; }
     else               { s1 = "abgesteckt"; c1 = C_DIM; }
@@ -917,8 +926,8 @@ static void drawCarValues() {
     }
   } else {
     String lp = "--";
-    if (wbOn()) lp = WB.charging ? (isnan(WB.power) ? String("laedt") : fmtW(WB.power)) : String("--");
-    else if (skCharging()) lp = fmtW(SK.powerKw * 1000);
+    if (D.carCharging) lp = isnan(D.car) || D.car <= 0 ? String("laedt") : fmtW(D.car);
+    else if (skChargingAway()) lp = fmtW(nz(skPowerW())) + " ausw.";
     field(10, 186, 200, 28, lp, C_CAR, &fonts::FreeSansBold12pt7b, C_BG, textdatum_t::middle_left);
     field(270, 186, 200, 28, skCharging() ? fmtMin(SK.remainMin) : String("--"), C_CAR, &fonts::FreeSansBold12pt7b, C_BG, textdatum_t::middle_right);
     String info;
