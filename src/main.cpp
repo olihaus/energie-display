@@ -56,7 +56,20 @@ struct Live {
   double pvTotal = NAN, impTotal = NAN, expTotal = NAN;   // kWh (EMMA-Zähler)
   float rawFeedIn = NAN;
   String carVehicle;               // evcc-Name des angesteckten Fahrzeugs
+  float houseRaw = 0;              // EMMA-Last inkl. Wallbox
 } D;
+
+// Huawei-Wallbox hinter dem EMMA (nur lesend, eigene Modbus-ID)
+struct Wallbox {
+  int id = -1;                     // Modbus-ID, -1 = unbekannt
+  int probe = 0;                   // Suche: Index in der Kandidatenliste
+  bool searchDone = false;
+  double totalWh = NAN;            // Zähler "Total energy charged"
+  double lastChgWh = NAN; uint32_t lastChgMs = 0; bool seenChange = false;
+  float power = NAN;               // aus Zählerdifferenz
+  bool charging = false;
+  String model;
+} WB;
 
 // Alle in evcc konfigurierten Fahrzeuge (auch nicht angesteckte)
 struct Car { String name, title; float soc = NAN, range = NAN; };
@@ -68,12 +81,13 @@ struct Today {
   uint32_t day = 0;
   double pv0 = NAN, imp0 = NAN, exp0 = NAN;               // Zählerstand um Mitternacht
   double pvWh = 0, impWh = 0, expWh = 0, houseWh = 0, chgWh = 0, disWh = 0, carWh = 0;
+  double wb0 = NAN;                                        // Wallbox-Zähler um Mitternacht (Wh)
 } T;
 
 static char lastError[64] = "";
 
 // Einstellungen (per Handy-Setup gespeichert, Vorgaben aus config.h)
-struct Config { String ssid, pass, emmaIp, evccHost, skodaKey, skodaVin; int source = DATA_SOURCE; int ledPct = 10; } cfg;
+struct Config { String ssid, pass, emmaIp, evccHost, skodaKey, skodaVin; int source = DATA_SOURCE; int ledPct = 10; String car2Name = "Leon"; } cfg;
 
 // Škoda Public API (offiziell, API-Key aus der MyŠkoda-App)
 struct SkodaData {
@@ -140,12 +154,20 @@ static uint32_t dayKey() {
   return (t.tm_year + 1900) * 10000 + (t.tm_mon + 1) * 100 + t.tm_mday;
 }
 
+static bool wbOn() { return cfg.source == SRC_EMMA && WB.id > 0 && !isnan(WB.totalWh); }
+// Auto-Leistung separat vom Haus? (evcc liefert getrennt, EMMA nur mit Wallbox-Zähler)
+static bool carSeparate() { return cfg.source == SRC_EVCC || wbOn(); }
+
 // Tageswerte (Zähler wenn vorhanden, sonst integriert)
 static double pvToday()  { return (!isnan(T.pv0)  && !isnan(D.pvTotal))  ? D.pvTotal  - T.pv0  : T.pvWh / 1000; }
 static double impToday() { return (!isnan(T.imp0) && !isnan(D.impTotal)) ? D.impTotal - T.imp0 : T.impWh / 1000; }
 static double expToday() { return (!isnan(T.exp0) && !isnan(D.expTotal)) ? D.expTotal - T.exp0 : T.expWh / 1000; }
+static double carToday() {
+  if (wbOn() && !isnan(T.wb0)) return max(0.0, (WB.totalWh - T.wb0) / 1000.0);
+  return T.carWh / 1000;
+}
 static double consToday() {
-  double c = T.houseWh / 1000 + (cfg.source == SRC_EVCC ? T.carWh / 1000 : 0);
+  double c = T.houseWh / 1000 + (carSeparate() ? T.carWh / 1000 : 0);
   if (cfg.source == SRC_EMMA) {   // Energiebilanz aus Zählern ist genauer
     double b = pvToday() + impToday() - expToday() - (T.chgWh - T.disWh) / 1000;
     if (b > 0) c = b;
@@ -153,7 +175,7 @@ static double consToday() {
   return c;
 }
 static float autarkyNow() {
-  float cons = nz(D.house) + (cfg.source == SRC_EVCC ? nz(D.car) : 0);
+  float cons = nz(D.house) + (carSeparate() ? nz(D.car) : 0);
   if (cons < 50) return NAN;
   float imp = D.grid > 0 ? D.grid : 0;
   return constrain(100.0f * (1 - imp / cons), 0, 100);
@@ -166,7 +188,7 @@ static void saveToday() {
   prefs.putDouble("pv0", T.pv0); prefs.putDouble("imp0", T.imp0); prefs.putDouble("exp0", T.exp0);
   prefs.putDouble("pvWh", T.pvWh); prefs.putDouble("impWh", T.impWh); prefs.putDouble("expWh", T.expWh);
   prefs.putDouble("houseWh", T.houseWh); prefs.putDouble("chgWh", T.chgWh);
-  prefs.putDouble("disWh", T.disWh); prefs.putDouble("carWh", T.carWh);
+  prefs.putDouble("disWh", T.disWh); prefs.putDouble("carWh", T.carWh); prefs.putDouble("wb0", T.wb0);
   prefs.end();
 }
 static void loadToday() {
@@ -175,7 +197,7 @@ static void loadToday() {
   T.pv0 = prefs.getDouble("pv0", NAN); T.imp0 = prefs.getDouble("imp0", NAN); T.exp0 = prefs.getDouble("exp0", NAN);
   T.pvWh = prefs.getDouble("pvWh", 0); T.impWh = prefs.getDouble("impWh", 0); T.expWh = prefs.getDouble("expWh", 0);
   T.houseWh = prefs.getDouble("houseWh", 0); T.chgWh = prefs.getDouble("chgWh", 0);
-  T.disWh = prefs.getDouble("disWh", 0); T.carWh = prefs.getDouble("carWh", 0);
+  T.disWh = prefs.getDouble("disWh", 0); T.carWh = prefs.getDouble("carWh", 0); T.wb0 = prefs.getDouble("wb0", NAN);
   prefs.end();
 }
 static void checkDayRollover() {
@@ -183,13 +205,14 @@ static void checkDayRollover() {
   uint32_t k = dayKey();
   if (k != T.day) {
     T = Today(); T.day = k;
-    T.pv0 = D.pvTotal; T.imp0 = D.impTotal; T.exp0 = D.expTotal;
+    T.pv0 = D.pvTotal; T.imp0 = D.impTotal; T.exp0 = D.expTotal; T.wb0 = WB.totalWh;
     saveToday();
   }
   // Zähler-Snapshot nachholen, falls um Mitternacht noch keine Zähler da waren
   if (isnan(T.pv0) && !isnan(D.pvTotal))   { T.pv0 = D.pvTotal - T.pvWh / 1000; }
   if (isnan(T.imp0) && !isnan(D.impTotal)) { T.imp0 = D.impTotal - T.impWh / 1000; }
   if (isnan(T.exp0) && !isnan(D.expTotal)) { T.exp0 = D.expTotal - T.expWh / 1000; }
+  if (isnan(T.wb0) && !isnan(WB.totalWh))  { T.wb0 = WB.totalWh; }
 }
 
 // ================================================================ Datenquellen
@@ -207,7 +230,7 @@ static bool fetchEmmaLive() {
   if (mb.read(31657, 2, g)) grid = s32(g);
   if (isnan(grid)) grid = feed;                          // Fallback
 
-  D.pv = nz(pv); D.house = nz(load); D.grid = nz(grid) * GRID_SIGN;
+  D.pv = nz(pv); D.houseRaw = nz(load); D.house = D.houseRaw; D.grid = nz(grid) * GRID_SIGN;
   D.batt = nz(bat) * BATT_SIGN; D.soc = soc; D.rawFeedIn = feed;
   return true;
 }
@@ -219,6 +242,51 @@ static void fetchEmmaCounters() {
   if (mb.read(31679, 4, r)) D.expTotal = u64(r) / 100.0;
   delay(50);
   if (mb.read(31687, 4, r)) D.impTotal = u64(r) / 100.0;
+}
+
+// Wallbox suchen: Modbus-IDs abklappern, bis "Charger" im Gerätenamen steht
+static const uint8_t WB_CANDIDATES[] = {2, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+static void wallboxSearchStep() {
+  if (WB.id > 0 || WB.searchDone) return;
+  if (WB.probe == 0) {                                     // gibt es überhaupt eine?
+    uint16_t c;
+    if (mb.read(30804, 1, &c) && c == 0) { WB.searchDone = true; return; }
+    delay(50);
+  }
+  if (WB.probe >= (int)sizeof(WB_CANDIDATES)) { WB.searchDone = true; return; }
+  uint8_t id = WB_CANDIDATES[WB.probe++];
+  uint16_t r[15];
+  if (mb.read(30000, 15, r, id)) {
+    char name[31]; for (int i = 0; i < 15; i++) { name[2 * i] = r[i] >> 8; name[2 * i + 1] = r[i] & 0xFF; } name[30] = 0;
+    String n = name; n.trim();
+    String l = n; l.toLowerCase();
+    if (l.indexOf("charger") >= 0) {
+      WB.id = id; WB.model = n;
+      prefs.begin("cfg", false); prefs.putInt("wbid", id); prefs.end();
+    }
+  }
+}
+
+static void fetchWallbox() {
+  if (WB.id <= 0) return;
+  uint16_t r[2];
+  if (!mb.read(30506, 2, r, WB.id)) return;
+  uint32_t v = ((uint32_t)r[0] << 16) | r[1];
+  if (v == 0xFFFFFFFF) return;
+  double wh = v;                                           // Gain 1000 auf kWh = Wh
+  uint32_t now = millis();
+  WB.totalWh = wh;
+  if (isnan(WB.lastChgWh)) { WB.lastChgWh = wh; WB.lastChgMs = now; return; }
+  if (wh > WB.lastChgWh + 0.5) {
+    uint32_t dt = now - WB.lastChgMs;
+    // Nach langer Pause ist die Zeitbasis unbrauchbar -> Leistung erst beim nächsten Schritt
+    WB.power = (WB.seenChange && dt < 600000) ? (float)((wh - WB.lastChgWh) * 3600000.0 / dt) : NAN;
+    WB.seenChange = true;
+    WB.lastChgWh = wh; WB.lastChgMs = now;
+    WB.charging = true;
+  } else if (now - WB.lastChgMs > 180000) {                // 3 Min ohne Zuwachs = lädt nicht
+    WB.charging = false; WB.power = 0; WB.seenChange = false;
+  }
 }
 
 static void addEvccFields(JsonObject f) {
@@ -392,16 +460,32 @@ static void fetchSkoda() {
 static bool skPlugged()  { return SK.valid && SK.state.length() && SK.state != "CONNECT_CABLE"; }
 static bool skCharging() { return SK.valid && SK.state == "CHARGING"; }
 
-// Ohne evcc: Škoda-Daten als "angestecktes Auto" für die Fluss-Seite
-static void applySkodaToLive() {
-  if (cfg.source == SRC_EVCC || !SK.valid) return;
-  D.carName = SK.name;
+// Ohne evcc: Auto-Status aus Wallbox-Zähler (wer auch immer lädt) + Škoda-API
+static void updateCarLive() {
+  if (cfg.source == SRC_EVCC) return;
   D.carVehicle = "";
+  D.carSession = NAN;
+  if (wbOn()) {
+    bool wbCh = WB.charging;
+    bool elroq = skPlugged() || skCharging();
+    float p = wbCh ? WB.power : 0;
+    D.car = p;                                             // NAN = lädt, Leistung noch unbekannt
+    D.carCharging = wbCh;
+    if (wbCh && !elroq) {                                  // Wallbox lädt, Škoda hängt nicht dran -> zweites Auto
+      D.carName = cfg.car2Name; D.carSoc = NAN; D.carConnected = true;
+    } else {
+      D.carName = SK.valid ? SK.name : String("Elroq");
+      D.carSoc = SK.soc; D.carConnected = elroq || wbCh;
+    }
+    D.house = max(0.0f, D.houseRaw - (isnan(p) ? 0 : p));  // Haus ohne Ladeleistung
+    return;
+  }
+  if (!SK.valid) return;
+  D.carName = SK.name;
   D.carSoc = SK.soc;
   D.carConnected = skPlugged();
   D.carCharging = skCharging();
   D.car = D.carCharging ? SK.powerKw * 1000 : 0;
-  D.carSession = NAN;
 }
 
 // ================================================================ Integration / Verlauf
@@ -419,7 +503,7 @@ static void integrate() {
   }
   lastIntegrate = now;
 
-  accPv += D.pv; accHouse += D.house + (cfg.source == SRC_EVCC ? nz(D.car) : 0); accGrid += D.grid; accN++;
+  accPv += D.pv; accHouse += D.house + (carSeparate() ? nz(D.car) : 0); accGrid += D.grid; accN++;
   if (now - lastMinute >= 60000) {
     lastMinute = now;
     hPv[hHead]    = (int16_t)(accPv / accN / 10);
@@ -506,7 +590,7 @@ static Flow flows[4] = {
   {240, HY + HH, 240, AY, 0, C_CAR, 0},           // Haus -> Auto
 };
 static bool isEvcc() { return cfg.source == SRC_EVCC; }
-static bool hasCar() { return isEvcc() || skodaOn(); }
+static bool hasCar() { return isEvcc() || skodaOn() || wbOn(); }
 
 static void drawFlowStatic() {
   box(PVX, PVY, PVW, PVH, "Solar", C_PV);
@@ -561,7 +645,8 @@ static void drawFlowValues() {
     bool charging = D.carCharging || (skodaOn() && skCharging());
     // Zeile 1: Status bzw. Ladeleistung
     String s1; uint16_t c1;
-    if (charging)      { s1 = fmtW(D.car > 0 ? D.car : SK.powerKw * 1000); c1 = C_EXP; }
+    if (charging)      { float cp = !isnan(D.car) && D.car > 0 ? D.car : (skCharging() ? SK.powerKw * 1000 : NAN);
+                         s1 = isnan(cp) ? String("laedt") : fmtW(cp); c1 = C_EXP; }
     else if (plugged)  { s1 = "angesteckt"; c1 = C_CAR; }
     else               { s1 = "abgesteckt"; c1 = C_DIM; }
     field(AX + 4, AY + 24, AW - 8, 22, s1, c1, &fonts::FreeSansBold9pt7b);
@@ -570,7 +655,8 @@ static void drawFlowValues() {
     for (int i = 0; i < nCars; i++) if (cars[i].name == D.carVehicle) nm = cars[i].title;
     if (nm.isEmpty()) nm = D.carName;
     float soc = D.carSoc;
-    if (skodaOn() && SK.valid && (nm.isEmpty() || !plugged || looksLikeSkodaName(nm))) { if (nm.isEmpty() || !D.carConnected) nm = SK.name; if (isnan(soc) || !D.carConnected) soc = SK.soc; }
+    bool otherCar = wbOn() && nm == cfg.car2Name;
+    if (!otherCar && skodaOn() && SK.valid && (nm.isEmpty() || !plugged || looksLikeSkodaName(nm))) { if (nm.isEmpty() || !D.carConnected) nm = SK.name; if (isnan(soc) || !D.carConnected) soc = SK.soc; }
     String s2 = (nm.length() ? nm.substring(0, 9) + " " : String("")) + (isnan(soc) ? String("") : fmtPct(soc));
     field(AX + 4, AY + 44, AW - 8, 14, s2.length() ? s2 : String("--"), C_DIM, &fonts::Font2);
     // Farbstreifen oben: grau = abgesteckt, lila = angesteckt, grün = lädt
@@ -588,7 +674,7 @@ static void drawFlowValues() {
   flows[1].power = D.grid;
   flows[1].col = D.grid >= 0 ? C_IMP : C_EXP;
   flows[2].power = D.batt;
-  flows[3].power = hasCar() ? nz(D.car) : 0;
+  flows[3].power = hasCar() ? (D.carCharging && isnan(D.car) ? 500 : nz(D.car)) : 0;
 }
 
 // Animierte Punkte auf den Verbindungslinien
@@ -687,7 +773,7 @@ static void drawTodayStatic() {
   uint16_t ac[6] = {C_PV, C_HOUSE, C_IMP, C_EXP, C_PV, C_EXP};
   for (int i = 0; i < 6; i++) box(tileX(i % 3), tileY(i / 3), TW, TH, lbl[i], ac[i]);
   textAt(10, 206, "Batterie geladen / entladen", C_DIM, &fonts::FreeSans9pt7b);
-  if (isEvcc()) textAt(10, 244, "Auto geladen (heute)", C_DIM, &fonts::FreeSans9pt7b);
+  if (isEvcc() || wbOn()) textAt(10, 244, "Auto geladen (heute)", C_DIM, &fonts::FreeSans9pt7b);
 }
 
 static void drawTodayValues() {
@@ -701,7 +787,7 @@ static void drawTodayValues() {
 
   String b = fmtKWh(T.chgWh / 1000) + "  /  " + fmtKWh(T.disWh / 1000);
   field(250, 202, 220, 26, b, C_BATT, &fonts::FreeSansBold9pt7b, C_BG, textdatum_t::middle_right);
-  if (isEvcc()) field(250, 240, 220, 26, fmtKWh(T.carWh / 1000), C_CAR, &fonts::FreeSansBold9pt7b, C_BG, textdatum_t::middle_right);
+  if (isEvcc() || wbOn()) field(250, 240, 220, 26, fmtKWh(carToday()), C_CAR, &fonts::FreeSansBold9pt7b, C_BG, textdatum_t::middle_right);
 }
 
 // ================================================================ Seite: Auto
@@ -747,6 +833,16 @@ static int buildCars(CarView* out) {
       if (!isnan(SK.range)) out[idx].range = SK.range;
       out[idx].plugged = out[idx].plugged || skPlugged();
       out[idx].charging = out[idx].charging || skCharging();
+    }
+  }
+  if (!isEvcc() && wbOn()) {
+    bool elroq = skPlugged() || skCharging();
+    for (int i = 0; i < n; i++)                               // Elroq hängt dran und Wallbox lädt
+      if (elroq && looksLikeSkoda(out[i].title)) out[i].charging = out[i].charging || WB.charging;
+    if (n < MAX_CARS) {
+      out[n].title = cfg.car2Name;
+      out[n].plugged = out[n].charging = WB.charging && !elroq;
+      n++;
     }
   }
   return n;
@@ -820,7 +916,10 @@ static void drawCarValues() {
       textAt(modeBtnX(i) + MBW / 2, MBY + MBH / 2, MLABEL[i], C_TEXT, &fonts::FreeSansBold9pt7b, textdatum_t::middle_center);
     }
   } else {
-    field(10, 186, 200, 28, skCharging() ? fmtW(SK.powerKw * 1000) : String("--"), C_CAR, &fonts::FreeSansBold12pt7b, C_BG, textdatum_t::middle_left);
+    String lp = "--";
+    if (wbOn()) lp = WB.charging ? (isnan(WB.power) ? String("laedt") : fmtW(WB.power)) : String("--");
+    else if (skCharging()) lp = fmtW(SK.powerKw * 1000);
+    field(10, 186, 200, 28, lp, C_CAR, &fonts::FreeSansBold12pt7b, C_BG, textdatum_t::middle_left);
     field(270, 186, 200, 28, skCharging() ? fmtMin(SK.remainMin) : String("--"), C_CAR, &fonts::FreeSansBold12pt7b, C_BG, textdatum_t::middle_right);
     String info;
     if (SK.err[0]) info = String("Skoda: ") + SK.err;
@@ -829,7 +928,8 @@ static void drawCarValues() {
       strftime(b, sizeof(b), "Stand Skoda-Cloud: %d.%m. %H:%M", &t); info = b;
     } else info = "Skoda-Daten werden geladen ...";
     field(10, 230, 460, 22, info, SK.err[0] ? C_WARN : C_DIM, &fonts::FreeSans9pt7b, C_BG, textdatum_t::middle_left);
-    field(10, 254, 460, 20, "Aktualisierung alle 5 Min (Limit der Skoda-API)", C_DIM, &fonts::Font2, C_BG, textdatum_t::middle_left);
+    field(10, 254, 460, 20, wbOn() ? "Ladeleistung live von der Wallbox, Akkustand alle 5 Min von Skoda"
+                                   : "Aktualisierung alle 5 Min (Limit der Skoda-API)", C_DIM, &fonts::Font2, C_BG, textdatum_t::middle_left);
   }
 }
 
@@ -838,13 +938,18 @@ static void drawInfoValues() {
   char l[12][64]; int n = 0;
   snprintf(l[n++], 64, "IP: %s   RSSI: %d dBm", WiFi.localIP().toString().c_str(), WiFi.RSSI());
   snprintf(l[n++], 64, "Quelle: %s", cfg.source == SRC_EMMA ? "EMMA Modbus TCP" : "evcc /api/state");
-  snprintf(l[n++], 64, "Uptime: %lu min   Heap: %u kB", millis() / 60000, ESP.getFreeHeap() / 1024);
-  snprintf(l[n++], 64, "Daten-Alter: %lu s", D.valid ? (millis() - D.ts) / 1000 : 0);
+  snprintf(l[n++], 64, "Uptime %lu min | Heap %u kB | Datenalter %lu s", millis() / 60000, ESP.getFreeHeap() / 1024,
+           D.valid ? (millis() - D.ts) / 1000 : 0);
   snprintf(l[n++], 64, "Fehler: %s", lastError[0] ? lastError : "keine");
   snprintf(l[n++], 64, "PV %.0f W | Haus %.0f W", D.pv, D.house);
   snprintf(l[n++], 64, "Netz %.0f W (+Bezug) | 30358 roh: %.0f", D.grid, D.rawFeedIn);
   snprintf(l[n++], 64, "Batt %.0f W (+Laden) | SoC %.1f %%", D.batt, D.soc);
   snprintf(l[n++], 64, "Zaehler PV %.2f | Imp %.2f | Exp %.2f", D.pvTotal, D.impTotal, D.expTotal);
+  if (cfg.source == SRC_EMMA) {
+    if (WB.id > 0) snprintf(l[n++], 64, "Wallbox ID %d | %.1f kWh | %s", WB.id, WB.totalWh / 1000,
+                            WB.charging ? (isnan(WB.power) ? "laedt" : (String((int)WB.power) + " W").c_str()) : "bereit");
+    else snprintf(l[n++], 64, "Wallbox: %s", WB.searchDone ? "nicht gefunden" : "suche ...");
+  }
   if (skodaOn()) snprintf(l[n++], 64, "Skoda: %s | Key bis %s", SK.err[0] ? SK.err : (SK.valid ? "ok" : "..."),
                           SK.expires.length() ? SK.expires.substring(0, 10).c_str() : "?");
   snprintf(l[n++], 64, "Einstellungen: http://%s/setup", WiFi.localIP().toString().c_str());
@@ -941,6 +1046,7 @@ static void handleJson() {
     d["car"] = D.car; if (!isnan(D.carSoc)) d["carSoc"] = D.carSoc; d["carMode"] = D.carMode;
     JsonArray ca = d["vehicles"].to<JsonArray>();
     if (skodaOn()) { d["skodaError"] = SK.err; d["skodaKeyExpires"] = SK.expires; }
+    if (wbOn()) { d["wallboxCharging"] = WB.charging; if (!isnan(WB.power)) d["wallboxPower"] = WB.power; d["wallboxTotalKWh"] = WB.totalWh / 1000; }
     for (int i = 0; i < ncj; i++) {
       JsonObject o = ca.add<JsonObject>();
       o["name"] = cvj[i].title;
@@ -990,6 +1096,7 @@ static void loadConfig() {
   cfg.skodaKey = prefs.getString("skkey", "");
   cfg.skodaVin = prefs.getString("skvin", "");
   cfg.ledPct = prefs.getInt("led", 10);
+  cfg.car2Name = prefs.getString("car2", "Leon");
   prefs.end();
 }
 static void saveConfig() {
@@ -999,6 +1106,7 @@ static void saveConfig() {
   prefs.putInt("src", cfg.source);
   prefs.putString("skkey", cfg.skodaKey); prefs.putString("skvin", cfg.skodaVin);
   prefs.putInt("led", cfg.ledPct);
+  prefs.putString("car2", cfg.car2Name);
   prefs.end();
 }
 
@@ -1034,6 +1142,8 @@ static String setupPage(bool scan) {
   h += htmlEsc(cfg.skodaKey);
   h += F("\"><label>VIN (Fahrgestellnummer, 17 Zeichen)</label><input name=skvin autocapitalize=characters maxlength=17 value=\"");
   h += htmlEsc(cfg.skodaVin);
+  h += F("\"><label>Name des zweiten Autos <small>(wenn die Wallbox l&auml;dt und es nicht der Skoda ist)</small></label><input name=car2 value=\"");
+  h += htmlEsc(cfg.car2Name);
   h += F("\"><label>Helligkeit LED (gr&uuml;n = &Uuml;berschuss, rot = Bezug)</label><select name=led>");
   const int lv[] = {0, 2, 5, 10, 25, 50, 100};
   for (int v : lv) {
@@ -1052,6 +1162,7 @@ static void handleSave() {
   if (web.hasArg("evcc")) cfg.evccHost = web.arg("evcc");
   if (web.hasArg("skkey")) { cfg.skodaKey = web.arg("skkey"); cfg.skodaKey.trim(); }
   if (web.hasArg("skvin")) { cfg.skodaVin = web.arg("skvin"); cfg.skodaVin.trim(); cfg.skodaVin.toUpperCase(); }
+  if (web.hasArg("car2")) { cfg.car2Name = web.arg("car2"); cfg.car2Name.trim(); if (cfg.car2Name.isEmpty()) cfg.car2Name = "Auto 2"; }
   if (web.hasArg("led")) cfg.ledPct = constrain(web.arg("led").toInt(), 0, 100);
   if (web.hasArg("src")) cfg.source = web.arg("src").toInt() == SRC_EVCC ? SRC_EVCC : SRC_EMMA;
   saveConfig();
@@ -1178,6 +1289,7 @@ void setup() {
   if (!emma.fromString(cfg.emmaIp)) emma = IPAddress(EMMA_IP);
   mb.begin(emma, EMMA_PORT, EMMA_UNIT_ID);
   loadToday();
+  prefs.begin("cfg", true); WB.id = prefs.getInt("wbid", -1); prefs.end();
   lastMinute = millis();
 
   tft.fillScreen(C_BG);
@@ -1202,6 +1314,10 @@ void loop() {
     bool ok;
     if (cfg.source == SRC_EMMA) {
       ok = fetchEmmaLive();
+      static uint32_t lastWb = 0;
+      if (ok && !WB.searchDone && WB.id <= 0) { delay(50); wallboxSearchStep(); }
+      if (ok && WB.id > 0 && millis() - lastWb >= 20000) { lastWb = millis(); delay(50); fetchWallbox(); }
+      if (ok) updateCarLive();
       if (ok && (lastCounter == 0 || millis() - lastCounter >= COUNTER_MS)) {
         lastCounter = millis(); delay(50); fetchEmmaCounters();
       }
@@ -1222,7 +1338,7 @@ void loop() {
   if (skodaOn() && WiFi.status() == WL_CONNECTED && millis() - lastSkoda >= skodaInterval) {
     lastSkoda = millis();
     fetchSkoda();
-    applySkodaToLive();
+    updateCarLive();
     if (page == P_CAR || page == P_FLOW || page == P_INFO) updatePage();
   }
 

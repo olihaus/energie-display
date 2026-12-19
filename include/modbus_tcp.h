@@ -7,7 +7,7 @@ class ModbusTcp {
 public:
   void begin(IPAddress ip, uint16_t port, uint8_t unit) { _ip = ip; _port = port; _unit = unit; }
 
-  bool read(uint16_t addr, uint16_t n, uint16_t* out) {
+  bool read(uint16_t addr, uint16_t n, uint16_t* out, int unit = -1) {
     if (n == 0 || n > 120) return false;
     if (!ensure()) return false;
     while (_c.available()) _c.read();
@@ -16,7 +16,7 @@ public:
     _tid++;
     req[0] = _tid >> 8; req[1] = _tid & 0xFF;
     req[2] = 0; req[3] = 0; req[4] = 0; req[5] = 6;
-    req[6] = _unit; req[7] = 0x03;
+    req[6] = unit >= 0 ? (uint8_t)unit : _unit; req[7] = 0x03;
     req[8] = addr >> 8; req[9] = addr & 0xFF;
     req[10] = n >> 8;   req[11] = n & 0xFF;
     if (_c.write(req, 12) != 12) { fail("write"); return false; }
